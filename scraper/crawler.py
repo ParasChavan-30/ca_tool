@@ -179,11 +179,15 @@ class WebsiteCrawler:
                 if not a_tag:
                     continue
 
-                raw_text = a_tag.get_text(strip=True).replace("\xa0", " ").strip()
-                # Clean trailing arrow glyphs & indicators
-                clean_title = raw_text
-                for suffix in ["\u25b6", ">", "\u00bb", "▼", "caret"]:
-                    clean_title = clean_title.rstrip(suffix).strip()
+                raw_text = a_tag.get_text(" ", strip=True).replace("\xa0", " ").strip()
+                # Clean trailing arrow glyphs & standalone 'caret' indicator (never use rstrip('caret') which strips c/a/r/e/t letters)
+                clean_title = re.sub(
+                    r'(?:\s*[\u25b6\u25bc\u25ba\u25b8>\u00bb▼►▸]+\s*|\s+\bcaret\b\s*)$',
+                    '',
+                    raw_text,
+                    flags=re.IGNORECASE
+                ).strip()
+                clean_title = re.sub(r'\s+', ' ', clean_title).strip()
 
                 current_path = path_stack + [clean_title] if clean_title else path_stack
                 href = a_tag.get("href", "").strip()

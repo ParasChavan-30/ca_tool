@@ -1,5 +1,7 @@
 import os
 import re
+import html
+import json
 import hashlib
 import urllib.parse
 import requests
@@ -16,138 +18,639 @@ class DataExtractor:
         os.makedirs(self.pdf_dir, exist_ok=True)
         self.known_acronyms = {
             'rbi': 'RBI', 'sebi': 'SEBI', 'rbisebi': 'RBI SEBI', 'gst': 'GST',
-            'vat': 'VAT', 'llp': 'LLP', 'fema': 'FEMA', 'tds': 'TDS',
-            'indas': 'Ind AS', 'roc': 'ROC', 'nsc': 'NSC', 'hra': 'HRA',
+            'vat': 'VAT', 'mvat': 'MVAT', 'llp': 'LLP', 'fema': 'FEMA', 'tds': 'TDS',
+            'tcs': 'TCS', 'indas': 'Ind AS', 'roc': 'ROC', 'nsc': 'NSC', 'hra': 'HRA',
             'nbfc': 'NBFC', 'nbfcs': 'NBFCs', 'cgst': 'CGST', 'sgst': 'SGST',
             'igst': 'IGST', 'utgst': 'UTGST', 'ifrs': 'IFRS', 'ifsc': 'IFSC',
             'micr': 'MICR', 'hsn': 'HSN', 'mrp': 'MRP', 'cst': 'CST',
             'cenvat': 'CENVAT', 'rera': 'RERA', 'mca': 'MCA', 'so': 'SO',
-            'cbdt': 'CBDT', 'ita': 'ITA', 'ibc': 'IBC', 'f_e_m_a': 'FEMA'
+            'cbdt': 'CBDT', 'cbic': 'CBIC', 'ita': 'ITA', 'ibc': 'IBC', 'itr': 'ITR',
+            'icai': 'ICAI', 'icwai': 'ICWAI', 'icsi': 'ICSI', 'pf': 'PF', 'epf': 'EPF',
+            'esi': 'ESI', 'esic': 'ESIC', 'emi': 'EMI', 'ipo': 'IPO', 'nri': 'NRI',
+            'pan': 'PAN', 'tan': 'TAN', 'din': 'DIN', 'cin': 'CIN', 'st': 'ST',
+            'it': 'IT', 'f_e_m_a': 'FEMA'
+        }
+        self.roman_numerals = {
+            'i', 'ii', 'iii', 'iv', 'v', 'vi', 'via', 'vib', 'vii', 'viii',
+            'ix', 'x', 'xi', 'xii', 'xiii', 'xiv', 'xv', 'xvi', 'xvii', 'xviii', 'xix', 'xx'
         }
         self.generic_titles = {
             "notification/circular search", "notification search", "circular search",
-            "search", "bulletins", "bulletin", "home", "welcome", "dashboard",
-            "default page", "default", "login", "query", "knowledge bank entry",
+            "advance search", "advanced search", "search", "home", "homepage", "home page",
+            "welcome", "dashboard", "default page", "default", "index", "main", "main page",
+            "login", "log in", "sign in", "signin", "sign up", "signup", "register",
+            "registration", "forgot password", "query", "knowledge bank", "knowledge hub",
+            "knowledge bank entry", "summary", "about us", "about", "contact us", "contact",
+            "our team", "team", "careers", "career", "services", "our services", "faq", "faqs",
+            "help", "privacy policy", "terms and conditions", "terms & conditions",
+            "terms of use", "terms of service", "sitemap", "site map", "page 1",
+            "view details", "details", "detail", "read more", "more", "click here",
+            "download", "downloads", "print", "back", "next", "previous", "untitled",
+            "untitled document", "loading", "loading...", "error", "404", "not found",
+            "page not found", "access denied", "menu", "navigation", "toggle navigation",
+            "fully amortized", "important notes", "notes", "note", "disclaimer",
+            "instructions", "notificationdetail", "notification detail", "notification details",
+            "pdf", "word", "excel", "open the calendar popup", "open the calendar popup.",
+            "section / rule number", "section / rule number content", "sr. no.", "s.no.",
+            "particulars", "description", "action", "actions", "form library", "overview",
+            "introduction", "related links", "apply here"
+        }
+        # Broad category/index labels that should yield to any specific document/section title
+        self.broad_category_labels = {
+            "bulletins", "bulletin", "calculators", "calculator", "forms", "form",
+            "utilities", "utility", "links", "link", "laws", "law", "acts", "act",
+            "rules", "rule", "notifications", "circulars"
+        }
+        self.known_firm_brands = {
             "suresh chandra & associates", "sca", "suresh chandra and associates",
-            "pankaj lunker & associates", "nexus advisors", "shah sol", "sujata bharti",
-            "step ladder", "sunil kapoor & associates", "virendra associates",
-            "skymap alliance", "ppd & company", "srg finserv", "summary", "about us",
-            "contact us", "our team", "careers", "page 1", "view details", "details",
-            "about", "services", "sca's services", "the sca vision", "fully amortized",
-            "important notes:", "important notes", "notes:", "notes", "note:", "note", "disclaimer", "instructions",
-            "notificationdetail", "notification detail", "notification details", "detail", "details", "pdf", "word", "excel"
+            "sca's services", "the sca vision", "pankaj lunker & associates",
+            "nexus advisors", "shah sol", "shahsol advisors", "shahsol advisors private limited",
+            "sujata bharti", "step ladder", "step ladder business solutions",
+            "sunil kapoor & associates", "virendra associates", "skymap alliance",
+            "ppd & company", "srg finserv"
+        }
+        self._domain_re = re.compile(
+            r'^(?:https?://)?(?:www\.)?[a-z0-9-]+(?:\.[a-z0-9-]+)*\.'
+            r'(?:com|in|co\.in|org|net|edu|gov|gov\.in|nic\.in|info|biz|io|co|uk|us|au|ca|ai|org\.in|net\.in|ac\.in|firm\.in)'
+            r'(?:/[^\s]*)?$',
+            re.IGNORECASE
+        )
+        self._brand_fluff_words = {
+            "welcome", "to", "official", "website", "site", "portal", "home",
+            "page", "chartered", "accountants", "accountant", "associates",
+            "advisors", "advisory", "consultants", "consulting", "solutions",
+            "business", "services", "company", "co", "finserv", "alliance",
+            "private", "limited", "pvt", "ltd", "llp", "and", "the", "of"
         }
 
-    def is_generic_or_widget(self, text):
-        """Checks if a string is a generic heading, navigation artifact, or date picker calendar widget."""
+    def _clean_whitespace(self, text):
         if not text:
-            return True
-        t = text.strip()
-        if len(t) < 2 or len(t) > 150:
-            return True
-        t_lower = t.lower()
-        if t_lower in self.generic_titles:
-            return True
-        if "notification/circular search" in t_lower or "notificationdetail" in t_lower:
-            return True
-        
-        # Strip all punctuation and test slug
-        t_slug = re.sub(r'[^a-z0-9]', '', t_lower)
-        if t_slug in ['notificationdetail', 'notificationdetails', 'notificationsearch', 'circularsearch']:
-            return True
+            return ""
+        cleaned = html.unescape(str(text))
+        if "&" in cleaned:
+            cleaned = html.unescape(cleaned)
+        cleaned = cleaned.replace("\xa0", " ")
+        cleaned = re.sub(r'[\r\n\t]+', ' ', cleaned)
+        cleaned = re.sub(r'\s+', ' ', cleaned).strip()
+        return cleaned
 
-        # Check branding phrases
-        if any(b in t_lower for b in ["suresh chandra", "pankaj lunker", "nexus advisors"]):
+    def normalize_title_text(self, text):
+        """Normalizes whitespace, HTML entities, decorative punctuation, raw slugs, and ALL-CAPS strings."""
+        t = self._clean_whitespace(text)
+        if not t:
+            return ""
+
+        # Strip leading/trailing decorative symbols without damaging internal parentheses/dots
+        t = re.sub(r'^[\s\-_:|•·»›«‹*/]+|[\s\-_:|•·»›«‹*/]+$', '', t).strip()
+        if not t:
+            return ""
+
+        # Convert raw filename/slug candidates (e.g. "Income_Tax_Forms", "TDSCalculator2026", "Quick_Links-MVAT")
+        has_underscore_slug = ('_' in t and ' ' not in t) or (t.count('_') >= 2 and len(t.split()) <= 2)
+        is_single_camelcase = (' ' not in t and bool(re.search(r'[a-z][A-Z]', t)) and 'ind as' not in t.lower())
+        is_cal_prefix = t.lower().startswith(('cal_', 'cal '))
+
+        if has_underscore_slug or is_single_camelcase or is_cal_prefix:
+            slug_converted = self.clean_slug_to_title(t)
+            if slug_converted:
+                t = slug_converted
+
+        # Normalize ALL-CAPS titles (>5 alpha chars) into readable Title Case preserving acronyms & Roman numerals
+        alpha_only = re.sub(r'[^a-zA-Z]', '', t)
+        if alpha_only and alpha_only.isupper() and len(alpha_only) > 5:
+            words = t.split()
+            formatted = []
+            for idx, w in enumerate(words):
+                core = w.strip(".,:;()[]{}\"'")
+                prefix = w[:len(w) - len(w.lstrip(".,:;()[]{}\"'"))]
+                suffix = w[len(w.rstrip(".,:;()[]{}\"'")):]
+                c_lower = core.lower()
+                if c_lower in self.known_acronyms:
+                    new_core = self.known_acronyms[c_lower]
+                elif c_lower in self.roman_numerals:
+                    new_core = core.upper()
+                elif idx > 0 and c_lower in {'of', 'and', 'the', 'for', 'in', 'on', 'to', 'with', 'under', 'by', 'u/s'}:
+                    new_core = c_lower
+                else:
+                    new_core = core.capitalize()
+                formatted.append(f"{prefix}{new_core}{suffix}")
+            t = " ".join(formatted)
+
+        return re.sub(r'\s+', ' ', t).strip()
+
+    def _extract_site_brand_info(self, soup, default_url=""):
+        """Dynamically infers domain and brand tokens from the target URL and page chrome."""
+        hosts = set()
+        brand_phrases = set()
+        brand_slugs = set()
+
+        if default_url:
+            parsed = urllib.parse.urlparse(default_url)
+            host = (parsed.netloc or "").lower().split(":")[0]
+            if host:
+                hosts.add(host)
+                bare = host[4:] if host.startswith("www.") else host
+                hosts.add(bare)
+                brand_slugs.add(re.sub(r'[^a-z0-9]', '', bare))
+                stem = bare.split(".")[0]
+                if len(stem) >= 3:
+                    brand_slugs.add(re.sub(r'[^a-z0-9]', '', stem))
+
+        if soup:
+            for attr_key, attr_val in [("property", "og:site_name"), ("name", "application-name")]:
+                meta = soup.find("meta", attrs={attr_key: attr_val})
+                if meta and meta.get("content"):
+                    val = self._clean_whitespace(meta.get("content"))
+                    if 2 <= len(val) <= 80:
+                        brand_phrases.add(val.lower())
+                        brand_slugs.add(re.sub(r'[^a-z0-9]', '', val.lower()))
+
+            for el in soup.select(".navbar-brand, .site-title, .brand-name, header .logo"):
+                txt = self._clean_whitespace(el.get_text(" ", strip=True))
+                if 2 <= len(txt) <= 80 and not self._domain_re.match(txt):
+                    brand_phrases.add(txt.lower())
+                    brand_slugs.add(re.sub(r'[^a-z0-9]', '', txt.lower()))
+                img = el.find("img", alt=True)
+                if img and img.get("alt"):
+                    alt = self._clean_whitespace(img.get("alt"))
+                    if 2 <= len(alt) <= 80:
+                        brand_phrases.add(alt.lower())
+                        brand_slugs.add(re.sub(r'[^a-z0-9]', '', alt.lower()))
+
+        return {
+            "hosts": hosts,
+            "brand_phrases": brand_phrases,
+            "brand_slugs": {s for s in brand_slugs if len(s) >= 3}
+        }
+
+    def _is_domain_or_url(self, text, brand_info=None):
+        t = self._clean_whitespace(text).strip("/")
+        if not t or " " in t:
+            return False
+        t_lower = t.lower()
+        if brand_info and (t_lower in brand_info["hosts"] or t_lower.lstrip("www.") in brand_info["hosts"]):
             return True
-        # Calendar date picker artifacts like <<<November 2026>>>, &lt;&lt;&lt;November 2026&gt;&gt;&gt;, <<November 2026>>
-        if re.search(r'(<|&lt;)+.*?(>|&gt;)+', t, re.I):
+        if t_lower.startswith(("http://", "https://", "www.")):
             return True
-        if re.search(r'\b(january|february|march|april|may|june|july|august|september|october|november|december)\s+\d{4}\b', t_lower):
-            return True
-        # Calculator outputs like "Instalment Amount: RS.0", "Total Effective Capital: Rs.0", "No. Of Installment:0"
-        if re.search(r':\s*(rs\.?\s*)?\d+', t_lower):
+        if self._domain_re.match(t_lower):
             return True
         return False
 
+    def _is_pure_branding(self, text, default_url="", brand_info=None):
+        """
+        Distinguishes pure website branding (e.g. 'pankajlunkerassociates.com', 'Suresh Chandra & Associates',
+        'Welcome to XYZ Advisors') from meaningful content titles that mention an organization name.
+        """
+        t = self._clean_whitespace(text)
+        if not t:
+            return True
+        t_lower = t.lower().rstrip(":.,;!")
+        t_slug = re.sub(r'[^a-z0-9]', '', t_lower)
+
+        if self._is_domain_or_url(t, brand_info):
+            return True
+
+        if t_lower in self.known_firm_brands:
+            return True
+
+        # Strip common welcome/official framing around a brand name
+        framed = re.sub(r'^(?:welcome\s+to|about|official\s+(?:website|portal)\s+of)\s+', '', t_lower).strip()
+        framed = re.sub(r'\s+(?:official\s+(?:website|portal)|home\s*page|home|portal)$', '', framed).strip()
+        framed_slug = re.sub(r'[^a-z0-9]', '', framed)
+
+        if framed in self.known_firm_brands:
+            return True
+
+        if brand_info:
+            if t_lower in brand_info["brand_phrases"] or framed in brand_info["brand_phrases"]:
+                return True
+            if t_slug in brand_info["brand_slugs"] or framed_slug in brand_info["brand_slugs"]:
+                return True
+
+            # Check if candidate only consists of brand words + generic firm/welcome fluff
+            words = [w for w in re.findall(r'[a-z0-9]+', framed) if w]
+            if words:
+                non_fluff = [w for w in words if w not in self._brand_fluff_words]
+                joined_non_fluff = "".join(non_fluff)
+                if not non_fluff:
+                    return True
+                for b_slug in brand_info["brand_slugs"]:
+                    if joined_non_fluff == b_slug or (len(b_slug) >= 5 and "".join(words) == b_slug):
+                        return True
+                # If a brand phrase is embedded, check whether >= 2 meaningful content words remain
+                for b_phrase in brand_info["brand_phrases"]:
+                    if b_phrase and b_phrase in framed:
+                        rem = framed.replace(b_phrase, "").strip()
+                        rem_words = [w for w in re.findall(r'[a-z0-9]+', rem) if w not in self._brand_fluff_words]
+                        if len(rem_words) < 2:
+                            return True
+
+        # Check known firm names only when there is no substantial non-brand content
+        for firm in ["suresh chandra", "pankaj lunker", "nexus advisors", "shahsol", "stepladder", "sunil kapoor", "virendra associates", "skymap alliance", "ppd & company", "srg finserv"]:
+            if firm in t_lower:
+                rem = re.sub(r'\b(?:' + re.escape(firm) + r'|&|and|associates|advisors|private|limited|pvt|ltd|llp|welcome|to|official|website|portal|home|services|vision)\b', ' ', t_lower)
+                rem_words = re.findall(r'[a-z0-9]{2,}', rem)
+                if len(rem_words) < 2:
+                    return True
+
+        return False
+
+    def is_generic_or_widget(self, text, default_url="", brand_info=None):
+        """Checks if a string is a generic heading, website branding/domain, navigation artifact, or date picker widget."""
+        if not text:
+            return True
+        t = self._clean_whitespace(text)
+        t = re.sub(r'^[\s\-_:|•·»›«‹*/]+|[\s\-_:|•·»›«‹*/]+$', '', t).strip()
+        if len(t) < 2 or len(t) > 180:
+            return True
+
+        t_lower = t.lower().rstrip(":.,;!")
+        # Reject pure numbers or symbol-only placeholders like "--%" or "---"
+        if not re.search(r'[a-zA-Z]{2,}', t):
+            return True
+
+        if t_lower in self.generic_titles or t.lower() in self.generic_titles:
+            return True
+        if "notification/circular search" in t_lower or "notificationdetail" in t_lower:
+            return True
+        if re.match(r'^welcome\s+to\b', t_lower) and len(t.split()) <= 8:
+            return True
+
+        t_slug = re.sub(r'[^a-z0-9]', '', t_lower)
+        if t_slug in {'notificationdetail', 'notificationdetails', 'notificationsearch', 'circularsearch', 'advancesearch', 'advancedsearch', 'opensthecalendarpopup', 'openthecalendarpopup'}:
+            return True
+
+        if self._is_pure_branding(t, default_url=default_url, brand_info=brand_info):
+            return True
+
+        # Calendar date picker artifacts like <<<November 2026>>>, &lt;&lt;&lt;November 2026&gt;&gt;&gt;, << < December 2026 > >>
+        if re.search(r'(<|&lt;)+.*?(>|&gt;)+', str(text), re.I):
+            return True
+        if re.match(r'^(?:january|february|march|april|may|june|july|august|september|october|november|december)\s+\d{4}$', t_lower):
+            return True
+        if re.search(r'\b(?:january|february|march|april|may|june|july|august|september|october|november|december)\s+\d{4}\b', t_lower) and len(t.split()) <= 3:
+            return True
+
+        # Calculator outputs like "Instalment Amount: RS.0", "Total Effective Capital: Rs.0", "Net Worth: Rs. 0"
+        if re.search(r':\s*(?:rs\.?\s*)?\d+', t_lower):
+            return True
+
+        return False
+
+    def _split_compound_title(self, raw_title, default_url="", brand_info=None):
+        """
+        Splits compound titles like 'Page Title | Brand' or 'Brand - Page Title'.
+        Returns (valid_parts, dropped_any) where dropped_any is True if any segment
+        was rejected as branding/domain/generic noise.
+        """
+        cleaned = self._clean_whitespace(raw_title)
+        if not cleaned:
+            return [], False
+
+        parts = [p.strip() for p in re.split(r'\s*(?:\||–|—|::|»|•)\s*|\s+-\s+', cleaned) if p and p.strip()]
+        valid_parts = []
+        dropped_any = False
+        for part in parts:
+            norm = self.normalize_title_text(part)
+            if norm and not self.is_generic_or_widget(norm, default_url=default_url, brand_info=brand_info):
+                valid_parts.append(norm)
+            else:
+                dropped_any = True
+        return valid_parts, dropped_any
+
+    def _clean_soup_for_content(self, soup):
+        """Clones soup and strips site-wide navigation, footers, sidebars, and calendar widgets while preserving article headers."""
+        soup_clean = BeautifulSoup(str(soup), "html.parser")
+        for tag in soup_clean.find_all(["script", "style", "noscript", "iframe", "svg"]):
+            tag.decompose()
+
+        for tag in soup_clean.find_all(["nav", "footer", "aside"]):
+            tag.decompose()
+
+        # Only decompose site-chrome <header> tags, NOT <header> inside <article> or <main>
+        for hdr in soup_clean.find_all("header"):
+            if not hdr.find_parent(["article", "main"]):
+                has_article_title = hdr.find(class_=re.compile(r'entry-title|post-title|page-title|article-title', re.I))
+                if not has_article_title:
+                    hdr.decompose()
+
+        noise_classes = (
+            "navbar", "nav-", "footer", "topbar", "sidebar", "menu-container",
+            "radpicker", "calendar", "rctitle", "rctitlebar", "datepicker",
+            "breadcrumb", "cookie", "modal"
+        )
+        for tag in list(soup_clean.find_all(True)):
+            if not getattr(tag, "attrs", None):
+                continue
+            cls_str = " ".join(tag.get("class", [])) if isinstance(tag.get("class"), list) else str(tag.get("class", ""))
+            id_str = str(tag.get("id", ""))
+            role_str = str(tag.get("role", "")).lower()
+            style_str = str(tag.get("style", "")).lower().replace(" ", "")
+            aria_hidden = str(tag.get("aria-hidden", "")).lower()
+
+            # Never decompose primary content containers
+            if re.search(r'(?:HomepagecontentControl|content_?control|main_?content|ContentPlaceHolder)', id_str, re.I):
+                continue
+
+            if role_str in ("navigation", "banner", "contentinfo"):
+                tag.decompose()
+                continue
+            if aria_hidden == "true" or "display:none" in style_str or "visibility:hidden" in style_str:
+                tag.decompose()
+                continue
+            if any(k in cls_str.lower() for k in noise_classes):
+                tag.decompose()
+                continue
+            if any(k in id_str.lower() for k in ("calendar", "datepicker", "datefrom", "dateto", "headercontrol", "menucontrol", "footerrcontrol")):
+                tag.decompose()
+                continue
+
+        # Identify primary content container
+        content_root = None
+        container_selectors = [
+            {"id": re.compile(r'^HomepagecontentControl', re.I)},
+            {"id": re.compile(r'content_?control|main_?content|ContentPlaceHolder', re.I)},
+            {"name": "main"},
+            {"attrs": {"role": "main"}},
+            {"name": "article"},
+            {"class_": re.compile(r'\b(?:main[-_]?content|entry[-_]?content|post[-_]?content|article[-_]?body|document[-_]?content|page[-_]?content)\b', re.I)},
+            {"id": re.compile(r'^(?:content|main)$', re.I)},
+        ]
+        for sel in container_selectors:
+            if "name" in sel:
+                cand = soup_clean.find(sel["name"])
+            elif "attrs" in sel:
+                cand = soup_clean.find(attrs=sel["attrs"])
+            else:
+                cand = soup_clean.find(**sel)
+            if cand and len(cand.get_text(strip=True)) >= 5:
+                content_root = cand
+                break
+
+        if not content_root:
+            content_root = soup_clean.body or soup_clean
+
+        return soup_clean, content_root
+
+    def _extract_document_or_law_heading(self, content_root, default_url="", brand_info=None):
+        """
+        Extracts document, notification, or law section headings from structured page content
+        (e.g., ASP.NET law section tables, notification subject lines, rdCenter headers, captions).
+        """
+        if not content_root:
+            return []
+
+        results = []
+
+        # 1. Prominent table title cell (e.g. <td class="rdCenter">Income Tax Act 2025</td>)
+        for td in content_root.find_all(["td", "caption", "div", "span"], class_=re.compile(r'\b(?:rdCenter|main-heading|doc-title|notification-title|circular-title|page-heading|content-heading)\b', re.I)):
+            txt = self.normalize_title_text(td.get_text(" ", strip=True))
+            if txt and "section / rule number" not in txt.lower() and not self.is_generic_or_widget(txt, default_url, brand_info):
+                results.append((txt, 82))
+
+        # 2. Law / Section / Rule detail table rows (e.g. /laws/221/Income_Tax_Act.aspx)
+        # Skip outer layout rows with nested tables and index pages listing multiple chapters
+        data_rows = []
+        seen_rows = set()
+        for tr in content_root.find_all("tr"):
+            if tr.find("table"):
+                continue
+            row_text = self._clean_whitespace(tr.get_text(" ", strip=True))
+            if not row_text or row_text in seen_rows:
+                continue
+            low = row_text.lower()
+            if any(skip in low for skip in ("section / rule number", "sr. no.", "s.no.", "particulars", "open the calendar")):
+                continue
+            if tr.find(class_=re.compile(r'subHeaderNew', re.I)):
+                continue
+            if len(row_text) >= 4:
+                seen_rows.add(row_text)
+                data_rows.append(row_text)
+
+        is_law_url = "/laws/" in (default_url or "").lower()
+        chapter_rows = [r for r in data_rows if re.match(r'^chapter\b', r, re.I)]
+        if is_law_url and len(data_rows) >= 2 and not chapter_rows:
+            # First row is often the Act/Rule header (e.g. 'Income_Tax_Act'), subsequent row(s) are the section
+            parent_label = self.normalize_title_text(data_rows[0])
+            section_rows = [r for r in data_rows[1:] if len(r) >= 4]
+            if len(section_rows) == 1:
+                sec_text = self._clean_whitespace(section_rows[0])
+                if len(sec_text) > 95:
+                    sec_text = sec_text[:95].rsplit(" ", 1)[0].rstrip(" ,;:-") + "..."
+                parent_singular = re.sub(r'\brules\b', 'rule', re.sub(r'\bacts\b', 'act', parent_label.lower())) if parent_label else ""
+                sec_singular = re.sub(r'\brules\b', 'rule', re.sub(r'\bacts\b', 'act', sec_text.lower()))
+                if parent_label and not self.is_generic_or_widget(parent_label, default_url, brand_info) and parent_label.lower() not in sec_text.lower() and parent_singular not in sec_singular:
+                    combined = f"{parent_label} - {sec_text}"
+                else:
+                    combined = parent_label if (parent_singular and parent_singular == sec_singular) else sec_text
+                if not self.is_generic_or_widget(combined, default_url, brand_info):
+                    results.append((combined, 84))
+
+        # 3. Notification / Circular subject lines in first ~1200 chars of content
+        content_lines = [self._clean_whitespace(line) for line in content_root.get_text("\n", strip=True).splitlines() if line.strip()]
+        for line in content_lines[:15]:
+            subj_match = re.match(r'^(?:subject|sub|title)\s*[:\-]\s*(.+)$', line, re.I)
+            if subj_match:
+                cand = self.normalize_title_text(subj_match.group(1))
+                if cand and not self.is_generic_or_widget(cand, default_url, brand_info):
+                    results.append((cand, 80))
+            elif re.match(r'^(?:notification|circular|press release|order)\s+(?:no\.?|number)\s*[:\-]?\s*[A-Z0-9/\-]{2,}', line, re.I) and len(line) <= 150:
+                cand = self.normalize_title_text(line)
+                if cand and not self.is_generic_or_widget(cand, default_url, brand_info):
+                    results.append((cand, 76))
+
+        # 4. Prominent top <b> / <strong> inside content_root
+        for b_tag in content_root.find_all(["b", "strong"], limit=5):
+            if b_tag.find_parent(["nav", "header", "footer"]):
+                continue
+            cand = self.normalize_title_text(b_tag.get_text(" ", strip=True))
+            if cand and 6 <= len(cand) <= 140 and not self.is_generic_or_widget(cand, default_url, brand_info):
+                results.append((cand, 64))
+                break
+
+        return results
+
+    def _extract_content_fallback(self, content_root, default_url="", brand_info=None):
+        """Derives a clean fallback title from actual page text when no heading or metadata yields a valid title."""
+        if not content_root:
+            return ""
+        for elem in content_root.find_all(["p", "li", "td", "div", "span"], limit=40):
+            # Prefer leaf or near-leaf blocks to avoid concatenating whole page bodies
+            if elem.find(["table", "form", "ul", "ol"]):
+                continue
+            txt = self._clean_whitespace(elem.get_text(" ", strip=True))
+            if len(txt) < 12:
+                continue
+            if re.search(r'(?:copyright|all rights reserved|powered by|cookie|javascript)', txt, re.I):
+                continue
+            if len(txt) > 100:
+                txt = txt[:100].rsplit(" ", 1)[0].rstrip(" ,;:-")
+            txt = self.normalize_title_text(txt)
+            if txt and not self.is_generic_or_widget(txt, default_url, brand_info):
+                return txt
+        return ""
+
     def extract_title(self, soup, default_url="", menu_title=""):
         """
-        Intelligent 4-tier title extraction system:
-        Priority 1: Page-specific heading (with widget/calendar decomposition)
-        Priority 2: Breadcrumb and navigation information
-        Priority 3: HTML metadata (<title>, og:title, twitter:title)
-        Priority 4: Intelligent URL hierarchy and slug parsing
+        Dynamic, website-independent multi-source title resolution system.
+        Evaluates and scores candidates from:
+        1. Main page H1 and semantic title elements
+        2. Other headings (H2, H3, H4)
+        3. Document / notification / law section headings in content
+        4. Navigation menu title & breadcrumbs
+        5. HTML <title> (with branding/domain stripping)
+        6. Open Graph / Twitter / Meta titles & JSON-LD
+        7. Intelligent URL slug hierarchy & content-based fallback
         """
-        # If a valid menu title was passed from navigation, use it if page heading is missing/generic
-        if menu_title and not self.is_generic_or_widget(menu_title):
-            candidate_menu = menu_title.strip()
-        else:
-            candidate_menu = None
+        brand_info = self._extract_site_brand_info(soup, default_url)
+        candidates = []  # list of (score, order_idx, title_str)
+        order_counter = 0
+
+        def add_candidate(raw_text, base_score, allow_compound=True):
+            nonlocal order_counter
+            if not raw_text:
+                return
+            full_norm = self.normalize_title_text(raw_text)
+            if allow_compound:
+                split_parts, dropped_any = self._split_compound_title(raw_text, default_url, brand_info)
+                if dropped_any and split_parts:
+                    # Prefer stripped content parts when a branding/generic segment was removed
+                    texts = split_parts
+                elif full_norm and not self.is_generic_or_widget(full_norm, default_url, brand_info):
+                    texts = [full_norm] + [p for p in split_parts if p != full_norm]
+                else:
+                    texts = split_parts
+            else:
+                texts = [full_norm] if full_norm else []
+
+            for idx, cand in enumerate(texts):
+                if not cand or self.is_generic_or_widget(cand, default_url, brand_info):
+                    continue
+                score = base_score - (idx * 2)
+                if cand.lower() in self.broad_category_labels:
+                    score -= 35
+                order_counter += 1
+                candidates.append((score, -order_counter, cand))
+
+        def _is_heading_block(elem):
+            if elem.find(["table", "ul", "ol", "form"]):
+                return False
+            raw = self._clean_whitespace(elem.get_text(" ", strip=True))
+            return bool(raw) and len(raw) <= 250
 
         if soup:
-            # Clone or clean soup to strip calendar popups, widgets, and navigation bars
-            soup_clean = BeautifulSoup(str(soup), "html.parser")
-            for tag in soup_clean.find_all(["nav", "header", "footer", "aside"]):
-                tag.decompose()
-            for tag in soup_clean.find_all(class_=lambda c: c and any(k in str(c).lower() for k in ["navbar", "nav-", "footer", "topbar", "raddock", "radpicker", "calendar", "rctitle", "datepicker"])):
-                tag.decompose()
-            for tag in soup_clean.find_all(id=lambda i: i and any(k in str(i).lower() for k in ["calendar", "datepicker", "datefrom", "dateto"])):
-                tag.decompose()
+            soup_clean, content_root = self._clean_soup_for_content(soup)
 
-            # Priority 1: Page-specific H1
-            h1 = soup_clean.find("h1")
-            if h1 and h1.get_text(strip=True):
-                val = h1.get_text(strip=True)
-                if not self.is_generic_or_widget(val):
-                    return val
+            # 1. Main page H1 (content_root first, then soup_clean)
+            for h1 in content_root.find_all("h1"):
+                if _is_heading_block(h1):
+                    add_candidate(h1.get_text(" ", strip=True), 100)
+            if not any(c[0] >= 90 for c in candidates):
+                for h1 in soup_clean.find_all("h1"):
+                    if _is_heading_block(h1):
+                        add_candidate(h1.get_text(" ", strip=True), 98)
 
-            # Priority 1b: Content H2 or H3
-            for tag_name in ["h2", "h3"]:
+            # 2. Semantic content heading classes
+            for elem in content_root.find_all(class_=re.compile(r'page[-_]?title|entry[-_]?title|post[-_]?title|article[-_]?title|doc[-_]?title|content[-_]?heading|main[-_]?heading', re.I)):
+                if _is_heading_block(elem):
+                    add_candidate(elem.get_text(" ", strip=True), 92)
+
+            # 3. Other meaningful page headings (H2, H3, H4)
+            for tag_name, weight in [("h2", 84), ("h3", 76), ("h4", 68)]:
+                for elem in content_root.find_all(tag_name):
+                    if _is_heading_block(elem):
+                        add_candidate(elem.get_text(" ", strip=True), weight)
                 for elem in soup_clean.find_all(tag_name):
-                    val = elem.get_text(strip=True)
-                    if not self.is_generic_or_widget(val) and len(val) > 3:
-                        return val
+                    if _is_heading_block(elem):
+                        add_candidate(elem.get_text(" ", strip=True), weight - 2)
 
-            # Priority 1c: Content heading classes
-            content_header = soup_clean.find(class_=re.compile(r'page-title|entry-title|content-heading', re.I))
-            if content_header and content_header.get_text(strip=True):
-                val = content_header.get_text(strip=True)
-                if not self.is_generic_or_widget(val):
-                    return val
+            # 4. Document / notification / law headings inside main content
+            for doc_title, doc_score in self._extract_document_or_law_heading(content_root, default_url, brand_info):
+                add_candidate(doc_title, doc_score, allow_compound=False)
 
-            # Priority 2: Breadcrumbs / Navigation items
-            breadcrumb = soup.find(class_=lambda c: c and 'breadcrumb' in str(c).lower())
+            # 5. Breadcrumbs
+            breadcrumb = soup.find(class_=re.compile(r'breadcrumb', re.I)) or soup.find("nav", attrs={"aria-label": re.compile(r'breadcrumb', re.I)})
             if breadcrumb:
-                items = [li.get_text(strip=True) for li in breadcrumb.find_all(['li', 'a', 'span'])]
-                meaningful = [i for i in items if not self.is_generic_or_widget(i)]
-                if meaningful:
-                    return meaningful[-1]
+                bc_items = [li.get_text(" ", strip=True) for li in breadcrumb.find_all(['li', 'a', 'span'])]
+                meaningful_bc = [
+                    self.normalize_title_text(i) for i in bc_items
+                    if not self.is_generic_or_widget(i, default_url, brand_info)
+                ]
+                if meaningful_bc:
+                    add_candidate(meaningful_bc[-1], 74, allow_compound=False)
 
-            if candidate_menu:
-                return candidate_menu
+            # 6. Navigation menu title (if supplied from Knowledge Bank menu discovery)
+            if menu_title:
+                add_candidate(menu_title, 80, allow_compound=False)
 
-            # Priority 3: HTML Metadata (<title>, og:title, twitter:title)
+            # 7. HTML <title> tag (always split branding/domain segments)
             if soup.title and soup.title.get_text(strip=True):
-                raw_title = soup.title.get_text(strip=True)
-                parts = [p.strip() for p in re.split(r'\||-|–|—', raw_title)]
-                for p in parts:
-                    if not self.is_generic_or_widget(p):
-                        return p
+                raw_html_title = soup.title.get_text(" ", strip=True)
+                title_parts, _ = self._split_compound_title(raw_html_title, default_url, brand_info)
+                for idx, part in enumerate(title_parts):
+                    add_candidate(part, 72 - (idx * 2), allow_compound=False)
 
-            for meta_prop in ['og:title', 'twitter:title']:
-                m = soup.find('meta', property=meta_prop) or soup.find('meta', attrs={'name': meta_prop})
-                if m and m.get('content'):
-                    val = m.get('content').strip()
-                    if not self.is_generic_or_widget(val):
-                        return val
+            # 8. Open Graph, Twitter, and Meta titles
+            meta_specs = [
+                ("property", "og:title", 70),
+                ("name", "og:title", 70),
+                ("name", "twitter:title", 69),
+                ("property", "twitter:title", 69),
+                ("name", "title", 68),
+                ("name", "dc.title", 68),
+                ("name", "citation_title", 68),
+                ("itemprop", "name", 66),
+            ]
+            for attr_key, attr_val, weight in meta_specs:
+                m = soup.find("meta", attrs={attr_key: re.compile(f"^{re.escape(attr_val)}$", re.I)})
+                if m and m.get("content"):
+                    add_candidate(m.get("content"), weight)
 
-        if candidate_menu:
-            return candidate_menu
+            # 9. JSON-LD article/webpage headline
+            for script in soup.find_all("script", type="application/ld+json"):
+                try:
+                    data = json.loads(script.string or "")
+                    items = data if isinstance(data, list) else [data]
+                    for obj in items:
+                        if not isinstance(obj, dict):
+                            continue
+                        obj_type = str(obj.get("@type", "")).lower()
+                        if obj_type in ("organization", "website", "person", "localbusiness"):
+                            continue
+                        for k in ("headline", "name"):
+                            if isinstance(obj.get(k), str):
+                                add_candidate(obj[k], 67)
+                except Exception:
+                    pass
+        else:
+            content_root = None
 
-        # Priority 4: Intelligent URL Hierarchy Extraction
+        if not soup and menu_title:
+            add_candidate(menu_title, 80, allow_compound=False)
+
+        # 10. URL slug fallback
         if default_url:
-            clean_url = self.extract_title_from_url(default_url)
-            if clean_url:
-                return clean_url
+            clean_url_title = self.extract_title_from_url(default_url)
+            if clean_url_title and not self.is_generic_or_widget(clean_url_title, default_url, brand_info):
+                add_candidate(clean_url_title, 50, allow_compound=False)
+
+        # 11. Content-based fallback when no structured title was valid
+        if not candidates and content_root is not None:
+            fb = self._extract_content_fallback(content_root, default_url, brand_info)
+            if fb:
+                add_candidate(fb, 40, allow_compound=False)
+
+        if candidates:
+            # Pick highest-scoring candidate (tie-breaker: earlier discovery order)
+            candidates.sort(key=lambda x: (x[0], x[1]), reverse=True)
+            return candidates[0][2]
+
+        # 12. Last resort: domain name only if URL exists and nothing meaningful could be derived
+        if default_url:
+            host = (urllib.parse.urlparse(default_url).netloc or "").lower()
+            host = host[4:] if host.startswith("www.") else host
+            if host:
+                return host
 
         return "Knowledge Bank Entry"
 
@@ -155,24 +658,29 @@ class DataExtractor:
         """Converts raw URL slugs into human-readable titles preserving acronyms."""
         if not slug:
             return ""
-        slug = re.sub(r'\.(aspx|html|htm|php)$', '', slug, flags=re.I)
+        slug = re.sub(r'\.(aspx|html|htm|php|jsp|cfm)$', '', slug, flags=re.I)
         slug = re.sub(r'^-?\d+[-_]', '', slug)
         if slug.lower() == 'f_e_m_a':
             return 'FEMA'
-        
-        # Split camelCase (e.g. HomeBuyerRefund -> Home Buyer Refund)
+
+        # Split camelCase (e.g. HomeBuyerRefund -> Home Buyer Refund, TDSCalculator2026 -> TDS Calculator 2026)
         slug = re.sub(r'([a-z])([A-Z])', r'\1 \2', slug)
         slug = re.sub(r'([A-Z]+)([A-Z][a-z])', r'\1 \2', slug)
+        slug = re.sub(r'([a-zA-Z])(\d{4}\b)', r'\1 \2', slug)
 
         words = re.split(r'[-_\s]+', slug)
         clean_words = []
-        for w in words:
+        for idx, w in enumerate(words):
             if not w:
                 continue
             w_lower = w.lower()
             if w_lower in self.known_acronyms:
                 clean_words.append(self.known_acronyms[w_lower])
-            elif w.isupper() and len(w) <= 5:
+            elif w_lower in self.roman_numerals:
+                clean_words.append(w.upper())
+            elif idx > 0 and w_lower in {'of', 'and', 'the', 'for', 'in', 'on', 'to', 'vs'}:
+                clean_words.append('Vs' if w_lower == 'vs' else w_lower)
+            elif w.isupper() and len(w) <= 5 and not re.search(r'[AEIOU]', w):
                 clean_words.append(w)
             else:
                 clean_words.append(w.capitalize())
@@ -186,25 +694,35 @@ class DataExtractor:
         if not url:
             return ""
         parsed = urllib.parse.urlparse(url)
-        segments = [s for s in parsed.path.split('/') if s and s != '.aspx']
+        segments = [urllib.parse.unquote(s) for s in parsed.path.split('/') if s and s != '.aspx']
         if not segments:
             return ""
 
         ignored_segments = {
-            'resources', 'laws', 'notificationsearch', 'advancesearch', 
+            'resources', 'laws', 'notificationsearch', 'advancesearch',
             'notification', 'bullnotification', 'resource', 'ca_tool',
-            'notificationdetail', 'notificationdetail.aspx'
+            'notificationdetail', 'notificationdetail.aspx',
+            'index', 'index.html', 'index.php', 'index.aspx',
+            'default', 'default.aspx', 'page', 'pages', 'post', 'posts',
+            'article', 'articles', 'doc', 'docs', 'view', 'detail', 'details',
+            'item', 'items', 'content'
         }
-        meaningful = [s for s in segments if s.lower() not in ignored_segments]
+        meaningful = [s for s in segments if s.lower() not in ignored_segments and not re.fullmatch(r'\d+', s)]
         if not meaningful:
-            meaningful = [s for s in segments if 'notificationdetail' not in s.lower()] or segments
+            meaningful = [s for s in segments if 'notificationdetail' not in s.lower() and not re.fullmatch(r'\d+', s)]
+        if not meaningful:
+            return ""
 
         candidate = meaningful[-1]
         title = self.clean_slug_to_title(candidate)
-        if title.lower() in ['bulletins', 'calculators', 'forms', 'utilities', 'links', 'laws']:
+        if title.lower() in self.broad_category_labels or title.lower() in self.generic_titles:
             if len(meaningful) > 1:
-                title = self.clean_slug_to_title(meaningful[-2])
+                alt = self.clean_slug_to_title(meaningful[-2])
+                if alt and alt.lower() not in self.generic_titles:
+                    title = alt
 
+        if not title or re.fullmatch(r'\d+', title) or title.lower() in {'index', 'page', 'doc', 'article', 'post', 'view', 'detail', 'details'}:
+            return ""
         return title
 
     def classify_category(self, title, html_text, page_url=""):
