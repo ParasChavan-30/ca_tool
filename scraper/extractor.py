@@ -27,7 +27,7 @@ class DataExtractor:
             'cbdt': 'CBDT', 'cbic': 'CBIC', 'ita': 'ITA', 'ibc': 'IBC', 'itr': 'ITR',
             'icai': 'ICAI', 'icwai': 'ICWAI', 'icsi': 'ICSI', 'pf': 'PF', 'epf': 'EPF',
             'esi': 'ESI', 'esic': 'ESIC', 'emi': 'EMI', 'ipo': 'IPO', 'nri': 'NRI',
-            'pan': 'PAN', 'tan': 'TAN', 'din': 'DIN', 'cin': 'CIN', 'st': 'ST',
+            'pan': 'PAN', 'tan': 'TAN', 'din': 'DIN', 'cin': 'CIN', 'sip': 'SIP', 'st': 'ST',
             'it': 'IT', 'f_e_m_a': 'FEMA'
         }
         self.roman_numerals = {
@@ -115,26 +115,31 @@ class DataExtractor:
             if slug_converted:
                 t = slug_converted
 
-        # Normalize ALL-CAPS titles (>5 alpha chars) into readable Title Case preserving acronyms & Roman numerals
+        # Normalize ALL-CAPS words (>3 chars with vowels, not known acronyms/Roman numerals) even inside mixed-case titles (e.g. 'Lumpsum CALCULATOR' -> 'Lumpsum Calculator')
+        words = t.split()
+        norm_words = []
         alpha_only = re.sub(r'[^a-zA-Z]', '', t)
-        if alpha_only and alpha_only.isupper() and len(alpha_only) > 5:
-            words = t.split()
-            formatted = []
-            for idx, w in enumerate(words):
-                core = w.strip(".,:;()[]{}\"'")
-                prefix = w[:len(w) - len(w.lstrip(".,:;()[]{}\"'"))]
-                suffix = w[len(w.rstrip(".,:;()[]{}\"'")):]
-                c_lower = core.lower()
-                if c_lower in self.known_acronyms:
-                    new_core = self.known_acronyms[c_lower]
-                elif c_lower in self.roman_numerals:
-                    new_core = core.upper()
-                elif idx > 0 and c_lower in {'of', 'and', 'the', 'for', 'in', 'on', 'to', 'with', 'under', 'by', 'u/s'}:
+        all_caps_title = bool(alpha_only and alpha_only.isupper() and len(alpha_only) > 5)
+        for idx, w in enumerate(words):
+            core = w.strip(".,:;()[]{}\"'")
+            prefix = w[:len(w) - len(w.lstrip(".,:;()[]{}\"'"))]
+            suffix = w[len(w.rstrip(".,:;()[]{}\"'")):]
+            c_lower = core.lower()
+            if c_lower in self.known_acronyms:
+                new_core = self.known_acronyms[c_lower]
+            elif c_lower in self.roman_numerals:
+                new_core = core.upper()
+            elif all_caps_title:
+                if idx > 0 and c_lower in {'of', 'and', 'the', 'for', 'in', 'on', 'to', 'with', 'under', 'by', 'u/s'}:
                     new_core = c_lower
                 else:
                     new_core = core.capitalize()
-                formatted.append(f"{prefix}{new_core}{suffix}")
-            t = " ".join(formatted)
+            elif len(words) <= 4 and core.isalpha() and core.isupper() and len(core) > 5 and re.search(r'[AEIOU]', core):
+                new_core = core.capitalize()
+            else:
+                new_core = core
+            norm_words.append(f"{prefix}{new_core}{suffix}")
+        t = " ".join(norm_words)
 
         return re.sub(r'\s+', ' ', t).strip()
 
@@ -291,8 +296,10 @@ class DataExtractor:
         if re.search(r'\b(?:january|february|march|april|may|june|july|august|september|october|november|december)\s+\d{4}\b', t_lower) and len(t.split()) <= 3:
             return True
 
-        # Calculator outputs like "Instalment Amount: RS.0", "Total Effective Capital: Rs.0", "Net Worth: Rs. 0"
+        # Calculator outputs / form label dumps like "Instalment Amount: RS.0" or "Principal (Rs.): ROI (%):"
         if re.search(r':\s*(?:rs\.?\s*)?\d+', t_lower):
+            return True
+        if t.count(":") >= 2 or re.search(r'\b(?:please select|investment amount|maturity amount)\s*:', t_lower):
             return True
 
         return False
@@ -404,6 +411,8 @@ class DataExtractor:
 
         # 1. Prominent table title cell (e.g. <td class="rdCenter">Income Tax Act 2025</td>)
         for td in content_root.find_all(["td", "caption", "div", "span"], class_=re.compile(r'\b(?:rdCenter|main-heading|doc-title|notification-title|circular-title|page-heading|content-heading)\b', re.I)):
+            if td.find(["table", "form", "input", "select", "textarea", "button"]):
+                continue
             txt = self.normalize_title_text(td.get_text(" ", strip=True))
             if txt and "section / rule number" not in txt.lower() and not self.is_generic_or_widget(txt, default_url, brand_info):
                 results.append((txt, 82))
@@ -533,7 +542,7 @@ class DataExtractor:
                 candidates.append((score, -order_counter, cand))
 
         def _is_heading_block(elem):
-            if elem.find(["table", "ul", "ol", "form"]):
+            if elem.find(["table", "ul", "ol", "form", "input", "select", "textarea", "button"]):
                 return False
             raw = self._clean_whitespace(elem.get_text(" ", strip=True))
             return bool(raw) and len(raw) <= 250

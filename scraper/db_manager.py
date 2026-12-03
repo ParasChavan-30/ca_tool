@@ -639,19 +639,19 @@ class DatabaseManager:
         existing = None
 
         # 1. Primary Match: Exact source_url in knowledge_bank
-        cursor.execute(f"SELECT id, source_url, content_hash, notification_number, summary, published_date, wp_post_id, wp_synced_at, last_synced_hash, sync_status FROM knowledge_bank WHERE source_url = {ph}", (source_url,))
+        cursor.execute(f"SELECT id, source_url, content_hash, notification_number, summary, published_date, wp_post_id, wp_synced_at, last_synced_hash, sync_status, title FROM knowledge_bank WHERE source_url = {ph}", (source_url,))
         existing = cursor.fetchone()
 
         # 1b. Secondary Match: Check if source_url exists in secondary linked sources table
         if not existing:
-            cursor.execute(f"SELECT kb.id, kb.source_url, kb.content_hash, kb.notification_number, kb.summary, kb.published_date, kb.wp_post_id, kb.wp_synced_at, kb.last_synced_hash, kb.sync_status FROM knowledge_bank_sources kbs JOIN knowledge_bank kb ON kbs.knowledge_bank_id = kb.id WHERE kbs.source_url = {ph}", (source_url,))
+            cursor.execute(f"SELECT kb.id, kb.source_url, kb.content_hash, kb.notification_number, kb.summary, kb.published_date, kb.wp_post_id, kb.wp_synced_at, kb.last_synced_hash, kb.sync_status, kb.title FROM knowledge_bank_sources kbs JOIN knowledge_bank kb ON kbs.knowledge_bank_id = kb.id WHERE kbs.source_url = {ph}", (source_url,))
             existing = cursor.fetchone()
 
         # 2. Multi-Attribute Fallback Match: Reference/Notification Number (if valid & not N/A)
         if not existing and notification_number and notification_number.strip().upper() not in ["N/A", "NONE", ""]:
             notif_clean = notification_number.strip()
             if len(notif_clean) >= 3:
-                cursor.execute(f"SELECT id, source_url, content_hash, notification_number, summary, published_date, wp_post_id, wp_synced_at, last_synced_hash, sync_status FROM knowledge_bank WHERE notification_number = {ph} AND authority_category = {ph}", (notif_clean, authority_category))
+                cursor.execute(f"SELECT id, source_url, content_hash, notification_number, summary, published_date, wp_post_id, wp_synced_at, last_synced_hash, sync_status, title FROM knowledge_bank WHERE notification_number = {ph} AND authority_category = {ph}", (notif_clean, authority_category))
                 existing = cursor.fetchone()
 
         # 3. Multi-Attribute Fallback Match: Title + Published Date (or exact Title match) - Exclude generic headers
@@ -666,15 +666,15 @@ class DatabaseManager:
         if not existing and title and len(title.strip()) > 10 and not is_generic_title:
             clean_title = title.strip()
             if published_date:
-                cursor.execute(f"SELECT id, source_url, content_hash, notification_number, summary, published_date, wp_post_id, wp_synced_at, last_synced_hash, sync_status FROM knowledge_bank WHERE title = {ph} AND (published_date = {ph} OR DATE(collected_date) = {ph})", (clean_title, published_date, published_date))
+                cursor.execute(f"SELECT id, source_url, content_hash, notification_number, summary, published_date, wp_post_id, wp_synced_at, last_synced_hash, sync_status, title FROM knowledge_bank WHERE title = {ph} AND (published_date = {ph} OR DATE(collected_date) = {ph})", (clean_title, published_date, published_date))
                 existing = cursor.fetchone()
             if not existing:
-                cursor.execute(f"SELECT id, source_url, content_hash, notification_number, summary, published_date, wp_post_id, wp_synced_at, last_synced_hash, sync_status FROM knowledge_bank WHERE title = {ph} AND authority_category = {ph}", (clean_title, authority_category))
+                cursor.execute(f"SELECT id, source_url, content_hash, notification_number, summary, published_date, wp_post_id, wp_synced_at, last_synced_hash, sync_status, title FROM knowledge_bank WHERE title = {ph} AND authority_category = {ph}", (clean_title, authority_category))
                 existing = cursor.fetchone()
 
         # 4. Fallback Match: Content Hash Fingerprint (only if not generic)
         if not existing and content_hash and not is_generic_title:
-            cursor.execute(f"SELECT id, source_url, content_hash, notification_number, summary, published_date, wp_post_id, wp_synced_at, last_synced_hash, sync_status FROM knowledge_bank WHERE content_hash = {ph}", (content_hash,))
+            cursor.execute(f"SELECT id, source_url, content_hash, notification_number, summary, published_date, wp_post_id, wp_synced_at, last_synced_hash, sync_status, title FROM knowledge_bank WHERE content_hash = {ph}", (content_hash,))
             existing = cursor.fetchone()
 
         if existing:
@@ -708,12 +708,30 @@ class DatabaseManager:
 
             # Same source URL: compare content hashes
             if content_hash and existing_hash and content_hash == existing_hash:
-                # Content is UNCHANGED: update last_checked_at and PRESERVE wp_synced_at and sync_status!
-                if self.use_mysql:
-                    cursor.execute("UPDATE knowledge_bank SET last_checked_at = %s WHERE id = %s", (now, kb_id))
+                # Content is UNCHANGED: heal title if stored title was a domain/generic artifact, otherwise update last_checked_at
+                existing_title = existing["title"] if isinstance(existing, dict) else (existing[10] if len(existing) > 10 else "")
+                existing_title_l = (existing_title or "").strip().lower()
+                source_host_bare = (urlparse(source_url).netloc or "").lower().removeprefix("www.")
+                needs_title_heal = bool(
+                    title and existing_title != title and (
+                        not existing_title_l
+                        or existing_title_l == source_host_bare
+                        or existing_title_l in ("knowledge bank entry", "notification/circular search", "summary", "home")
+                        or "." in existing_title_l and " " not in existing_title_l
+                    )
+                )
+                if needs_title_heal:
+                    if self.use_mysql:
+                        cursor.execute("UPDATE knowledge_bank SET title = %s, authority_category = %s, last_updated_at = %s, last_checked_at = %s WHERE id = %s", (title, authority_category, now, now, kb_id))
+                    else:
+                        cursor.execute("UPDATE knowledge_bank SET title = ?, authority_category = ?, last_updated_at = ?, last_checked_at = ? WHERE id = ?", (title, authority_category, now, now, kb_id))
+                        conn.commit()
                 else:
-                    cursor.execute("UPDATE knowledge_bank SET last_checked_at = ? WHERE id = ?", (now, kb_id))
-                    conn.commit()
+                    if self.use_mysql:
+                        cursor.execute("UPDATE knowledge_bank SET last_checked_at = %s WHERE id = %s", (now, kb_id))
+                    else:
+                        cursor.execute("UPDATE knowledge_bank SET last_checked_at = ? WHERE id = ?", (now, kb_id))
+                        conn.commit()
                 conn.close()
                 return kb_id, "UNCHANGED"
             else:
