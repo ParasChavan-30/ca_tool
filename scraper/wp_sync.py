@@ -297,8 +297,33 @@ class WordPressSyncEngine:
 
         return None
 
+    def delete_wp_post(self, wp_post_id, force_delete=False):
+        """Moves an existing WordPress knowledge_bank post to Trash (or deletes permanently if force_delete=True)."""
+        if not self.is_configured() or not wp_post_id:
+            return {"success": False, "error": "WordPress not configured or missing wp_post_id"}
+
+        url = f"{self.base_url}/wp-json/wp/v2/{self.post_type}/{int(wp_post_id)}"
+        params = {"force": "true"} if force_delete else {}
+        try:
+            resp = self.session.delete(url, params=params, timeout=self.timeout)
+            if resp.status_code in [200, 202, 410]:
+                logger.info(f"{'Permanently deleted' if force_delete else 'Trashed'} WP Post ID {wp_post_id}")
+                return {"success": True, "wp_post_id": int(wp_post_id)}
+            if resp.status_code == 404:
+                logger.info(f"WP Post ID {wp_post_id} already absent (404) on WordPress.")
+                return {"success": True, "wp_post_id": int(wp_post_id), "already_missing": True}
+            err_msg = f"HTTP {resp.status_code}: {resp.text[:200]}"
+            logger.warning(f"Failed deleting WP Post ID {wp_post_id}: {err_msg}")
+            return {"success": False, "error": err_msg}
+        except Exception as e:
+            logger.error(f"Exception deleting WP Post ID {wp_post_id}: {e}")
+            return {"success": False, "error": str(e)}
+
     def sync_item(self, item):
         """Syncs or updates a single knowledge entry to the remote WordPress ACF Post Type."""
+        if item.get("has_data") == 0 or item.get("sync_status") == "SKIPPED_EMPTY":
+            return {"success": False, "kb_id": item.get("id"), "skipped": True, "error": "Skipped empty item"}
+
         wp_post_id = item.get("wp_post_id")
 
         # Step 0: Pre-check duplicate check against WordPress REST API if wp_post_id is not set locally

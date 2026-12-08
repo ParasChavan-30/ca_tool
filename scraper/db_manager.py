@@ -285,6 +285,9 @@ class DatabaseManager:
                 cursor.execute("SHOW COLUMNS FROM knowledge_bank LIKE 'wp_error'")
                 if not cursor.fetchone():
                     cursor.execute("ALTER TABLE knowledge_bank ADD COLUMN wp_error TEXT NULL AFTER sync_status")
+                cursor.execute("SHOW COLUMNS FROM knowledge_bank LIKE 'has_data'")
+                if not cursor.fetchone():
+                    cursor.execute("ALTER TABLE knowledge_bank ADD COLUMN has_data TINYINT(1) DEFAULT 1 AFTER wp_error")
 
                 cursor.execute("SHOW COLUMNS FROM execution_logs LIKE 'items_added'")
                 if not cursor.fetchone():
@@ -342,6 +345,8 @@ class DatabaseManager:
                     cursor.execute("ALTER TABLE knowledge_bank ADD COLUMN sync_status TEXT DEFAULT 'PENDING'")
                 if 'wp_error' not in columns:
                     cursor.execute("ALTER TABLE knowledge_bank ADD COLUMN wp_error TEXT")
+                if 'has_data' not in columns:
+                    cursor.execute("ALTER TABLE knowledge_bank ADD COLUMN has_data INTEGER DEFAULT 1")
 
                 cursor.execute("PRAGMA table_info(execution_logs)")
                 log_cols = [row[1] for row in cursor.fetchall()]
@@ -639,11 +644,13 @@ class DatabaseManager:
         existing = None
 
         # 1. Primary Match: Exact source_url in knowledge_bank
+        cursor.execute(f"SELECT id, source_url, content_hash, notification_number, summary, published_date, wp_post_id, wp_synced_at, last_synced_hash, sync_status FROM knowledge_bank WHERE source_url = {ph}", (source_url,))
         cursor.execute(f"SELECT id, source_url, content_hash, notification_number, summary, published_date, wp_post_id, wp_synced_at, last_synced_hash, sync_status, title FROM knowledge_bank WHERE source_url = {ph}", (source_url,))
         existing = cursor.fetchone()
 
         # 1b. Secondary Match: Check if source_url exists in secondary linked sources table
         if not existing:
+            cursor.execute(f"SELECT kb.id, kb.source_url, kb.content_hash, kb.notification_number, kb.summary, kb.published_date, kb.wp_post_id, kb.wp_synced_at, kb.last_synced_hash, kb.sync_status FROM knowledge_bank_sources kbs JOIN knowledge_bank kb ON kbs.knowledge_bank_id = kb.id WHERE kbs.source_url = {ph}", (source_url,))
             cursor.execute(f"SELECT kb.id, kb.source_url, kb.content_hash, kb.notification_number, kb.summary, kb.published_date, kb.wp_post_id, kb.wp_synced_at, kb.last_synced_hash, kb.sync_status, kb.title FROM knowledge_bank_sources kbs JOIN knowledge_bank kb ON kbs.knowledge_bank_id = kb.id WHERE kbs.source_url = {ph}", (source_url,))
             existing = cursor.fetchone()
 
@@ -651,6 +658,7 @@ class DatabaseManager:
         if not existing and notification_number and notification_number.strip().upper() not in ["N/A", "NONE", ""]:
             notif_clean = notification_number.strip()
             if len(notif_clean) >= 3:
+                cursor.execute(f"SELECT id, source_url, content_hash, notification_number, summary, published_date, wp_post_id, wp_synced_at, last_synced_hash, sync_status FROM knowledge_bank WHERE notification_number = {ph} AND authority_category = {ph}", (notif_clean, authority_category))
                 cursor.execute(f"SELECT id, source_url, content_hash, notification_number, summary, published_date, wp_post_id, wp_synced_at, last_synced_hash, sync_status, title FROM knowledge_bank WHERE notification_number = {ph} AND authority_category = {ph}", (notif_clean, authority_category))
                 existing = cursor.fetchone()
 
@@ -666,14 +674,17 @@ class DatabaseManager:
         if not existing and title and len(title.strip()) > 10 and not is_generic_title:
             clean_title = title.strip()
             if published_date:
+                cursor.execute(f"SELECT id, source_url, content_hash, notification_number, summary, published_date, wp_post_id, wp_synced_at, last_synced_hash, sync_status FROM knowledge_bank WHERE title = {ph} AND (published_date = {ph} OR DATE(collected_date) = {ph})", (clean_title, published_date, published_date))
                 cursor.execute(f"SELECT id, source_url, content_hash, notification_number, summary, published_date, wp_post_id, wp_synced_at, last_synced_hash, sync_status, title FROM knowledge_bank WHERE title = {ph} AND (published_date = {ph} OR DATE(collected_date) = {ph})", (clean_title, published_date, published_date))
                 existing = cursor.fetchone()
             if not existing:
+                cursor.execute(f"SELECT id, source_url, content_hash, notification_number, summary, published_date, wp_post_id, wp_synced_at, last_synced_hash, sync_status FROM knowledge_bank WHERE title = {ph} AND authority_category = {ph}", (clean_title, authority_category))
                 cursor.execute(f"SELECT id, source_url, content_hash, notification_number, summary, published_date, wp_post_id, wp_synced_at, last_synced_hash, sync_status, title FROM knowledge_bank WHERE title = {ph} AND authority_category = {ph}", (clean_title, authority_category))
                 existing = cursor.fetchone()
 
         # 4. Fallback Match: Content Hash Fingerprint (only if not generic)
         if not existing and content_hash and not is_generic_title:
+            cursor.execute(f"SELECT id, source_url, content_hash, notification_number, summary, published_date, wp_post_id, wp_synced_at, last_synced_hash, sync_status FROM knowledge_bank WHERE content_hash = {ph}", (content_hash,))
             cursor.execute(f"SELECT id, source_url, content_hash, notification_number, summary, published_date, wp_post_id, wp_synced_at, last_synced_hash, sync_status, title FROM knowledge_bank WHERE content_hash = {ph}", (content_hash,))
             existing = cursor.fetchone()
 
@@ -708,6 +719,9 @@ class DatabaseManager:
 
             # Same source URL: compare content hashes
             if content_hash and existing_hash and content_hash == existing_hash:
+                # Content is UNCHANGED: update last_checked_at and PRESERVE wp_synced_at and sync_status!
+                if self.use_mysql:
+                    cursor.execute("UPDATE knowledge_bank SET last_checked_at = %s WHERE id = %s", (now, kb_id))
                 # Content is UNCHANGED: heal title if stored title was a domain/generic artifact, otherwise update last_checked_at
                 existing_title = existing["title"] if isinstance(existing, dict) else (existing[10] if len(existing) > 10 else "")
                 existing_title_l = (existing_title or "").strip().lower()
@@ -727,6 +741,8 @@ class DatabaseManager:
                         cursor.execute("UPDATE knowledge_bank SET title = ?, authority_category = ?, last_updated_at = ?, last_checked_at = ? WHERE id = ?", (title, authority_category, now, now, kb_id))
                         conn.commit()
                 else:
+                    cursor.execute("UPDATE knowledge_bank SET last_checked_at = ? WHERE id = ?", (now, kb_id))
+                    conn.commit()
                     if self.use_mysql:
                         cursor.execute("UPDATE knowledge_bank SET last_checked_at = %s WHERE id = %s", (now, kb_id))
                     else:
@@ -747,7 +763,7 @@ class DatabaseManager:
                             UPDATE knowledge_bank
                             SET title = %s, authority_category = %s, notification_number = %s, summary = %s,
                                 published_date = %s, full_html_content = %s, content_hash = %s,
-                                last_updated_at = %s, last_checked_at = %s, sync_status = %s
+                                last_updated_at = %s, last_checked_at = %s, sync_status = %s, has_data = 1
                             WHERE id = %s
                         """
                         cursor.execute(query, (title, authority_category, notification_number, summary, published_date, full_html_content, content_hash, now, now, new_status, kb_id))
@@ -756,7 +772,7 @@ class DatabaseManager:
                             UPDATE knowledge_bank
                             SET title = ?, authority_category = ?, notification_number = ?, summary = ?,
                                 published_date = ?, full_html_content = ?, content_hash = ?,
-                                last_updated_at = ?, last_checked_at = ?, sync_status = ?
+                                last_updated_at = ?, last_checked_at = ?, sync_status = ?, has_data = 1
                             WHERE id = ?
                         """
                         cursor.execute(query, (title, authority_category, notification_number, summary, published_date, full_html_content, content_hash, now, now, new_status, kb_id))
@@ -769,7 +785,7 @@ class DatabaseManager:
                             UPDATE knowledge_bank
                             SET title = %s, authority_category = %s, notification_number = %s, summary = %s,
                                 published_date = %s, full_html_content = %s, content_hash = %s,
-                                last_updated_at = %s, last_checked_at = %s, wp_synced_at = NULL, sync_status = %s
+                                last_updated_at = %s, last_checked_at = %s, wp_synced_at = NULL, sync_status = %s, has_data = 1
                             WHERE id = %s
                         """
                         cursor.execute(query, (title, authority_category, notification_number, summary, published_date, full_html_content, content_hash, now, now, new_status, kb_id))
@@ -778,7 +794,7 @@ class DatabaseManager:
                             UPDATE knowledge_bank
                             SET title = ?, authority_category = ?, notification_number = ?, summary = ?,
                                 published_date = ?, full_html_content = ?, content_hash = ?,
-                                last_updated_at = ?, last_checked_at = ?, wp_synced_at = NULL, sync_status = ?
+                                last_updated_at = ?, last_checked_at = ?, wp_synced_at = NULL, sync_status = ?, has_data = 1
                             WHERE id = ?
                         """
                         cursor.execute(query, (title, authority_category, notification_number, summary, published_date, full_html_content, content_hash, now, now, new_status, kb_id))
@@ -794,15 +810,15 @@ class DatabaseManager:
             # New Item: ADDED
             if self.use_mysql:
                 query = """
-                    INSERT INTO knowledge_bank (source_id, source_url, title, authority_category, notification_number, summary, published_date, full_html_content, content_hash, collected_date)
-                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                    INSERT INTO knowledge_bank (source_id, source_url, title, authority_category, notification_number, summary, published_date, full_html_content, content_hash, collected_date, has_data)
+                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, 1)
                 """
                 cursor.execute(query, (source_id, source_url, title, authority_category, notification_number, summary, published_date, full_html_content, content_hash, collected_date))
                 kb_id = cursor.lastrowid
             else:
                 query = """
-                    INSERT INTO knowledge_bank (source_id, source_url, title, authority_category, notification_number, summary, published_date, full_html_content, content_hash, collected_date)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    INSERT INTO knowledge_bank (source_id, source_url, title, authority_category, notification_number, summary, published_date, full_html_content, content_hash, collected_date, has_data)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)
                 """
                 cursor.execute(query, (source_id, source_url, title, authority_category, notification_number, summary, published_date, full_html_content, content_hash, collected_date))
                 conn.commit()
@@ -938,7 +954,10 @@ class DatabaseManager:
         cursor = conn.cursor(dictionary=True) if self.use_mysql else conn.cursor()
         ph = "%s" if self.use_mysql else "?"
         
-        where_clauses = []
+        where_clauses = [
+            "(kb.has_data IS NULL OR kb.has_data = 1)",
+            "(kb.sync_status IS NULL OR kb.sync_status != 'SKIPPED_EMPTY')"
+        ]
         params = []
         
         if item_id is not None:
