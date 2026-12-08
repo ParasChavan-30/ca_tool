@@ -270,10 +270,11 @@ class WebsiteCrawler:
 
         return list(kb_links)
 
-    def _scrape_single_page(self, url, source_id, session, menu_meta=None):
+    def _scrape_single_page(self, url, source_id, session, menu_meta=None, source_name=None):
         """Scrapes a single Knowledge Bank page, its attachments, subpages, and discovers child links using delta hashing."""
+        source_label = source_name or (urllib.parse.urlparse(url).netloc or "unknown")
         try:
-            logger.info(f"Scraping Knowledge Bank page: {url}")
+            logger.info(f"Scraping Knowledge Bank page [{source_label}]: {url}")
             proxy = get_proxy_dict()
             try:
                 page_resp = session.get(url, headers=HTTP_HEADERS, timeout=REQUEST_TIMEOUT, proxies=proxy)
@@ -284,26 +285,37 @@ class WebsiteCrawler:
                     raise req_err
 
             if page_resp.status_code != 200:
-                logger.warning(f"Skipping {url} - HTTP {page_resp.status_code}")
+                logger.warning(f"Skipping [{source_label}] {url} - HTTP {page_resp.status_code}")
                 return False, [], "FAILED"
 
             html_content = page_resp.text
             soup = BeautifulSoup(html_content, "html.parser")
 
-            # Discover child article links early so category index pages still queue children even if skipped
+            # Discover child article links early so category/Bulletin index pages still queue children even if skipped
             child_links = self.discover_knowledge_links(url, html_content)
+
+            # Determine preliminary page classification for structured diagnostics
+            prelim_category = (menu_meta.get("category") if menu_meta else "") or self.extractor.classify_category("", "", url)
 
             # Extract attachments to check valid PDF/document presence before content validation
             attachments = self.extractor.extract_and_download_pdfs(soup, url, session=session)
 
             # Validate that page contains meaningful text, genuine data tables, or valid attachments
             validation = self.extractor.has_meaningful_data(soup, html_content, attachments)
+            m = validation.get("metrics") or {}
+            diag_msg = (
+                f"source={source_label} | category={prelim_category} | url={url} | "
+                f"container={m.get('content_container', 'none')} | chars={m.get('char_count', 0)} | "
+                f"words={m.get('word_count', 0)} | table_rows={m.get('data_table_rows', 0)} | "
+                f"attachments={m.get('valid_attachments', 0)} | child_links={len(child_links)} | "
+                f"result={validation.get('status')} | reason={validation.get('reason')}"
+            )
+
             if not validation.get("is_valid"):
-                logger.info(
-                    f"{validation.get('reason', 'SKIPPED_EMPTY')} | URL: {url} "
-                    f"(Queued {len(child_links)} child link(s))"
-                )
+                logger.info(f"[VALIDATION_SKIP] {diag_msg}")
                 return False, child_links, "SKIPPED_EMPTY"
+
+            logger.info(f"[VALIDATION_PASS] {diag_msg}")
 
             # Extract Intelligent Title using 4-tier hierarchy (page heading -> menu -> metadata -> URL)
             menu_title_candidate = menu_meta.get("menu_title") if menu_meta else ""
@@ -451,7 +463,7 @@ class WebsiteCrawler:
                 for url in to_visit:
                     visited_urls.add(url)
                     meta = url_metadata.get(url)
-                    futures[executor.submit(self._scrape_single_page, url, source_id, session, meta)] = (url, meta)
+                    futures[executor.submit(self._scrape_single_page, url, source_id, session, meta, name)] = (url, meta)
 
                 for future in as_completed(futures):
                     url, parent_meta = futures[future]
