@@ -290,6 +290,21 @@ class WebsiteCrawler:
             html_content = page_resp.text
             soup = BeautifulSoup(html_content, "html.parser")
 
+            # Discover child article links early so category index pages still queue children even if skipped
+            child_links = self.discover_knowledge_links(url, html_content)
+
+            # Extract attachments to check valid PDF/document presence before content validation
+            attachments = self.extractor.extract_and_download_pdfs(soup, url, session=session)
+
+            # Validate that page contains meaningful text, genuine data tables, or valid attachments
+            validation = self.extractor.has_meaningful_data(soup, html_content, attachments)
+            if not validation.get("is_valid"):
+                logger.info(
+                    f"{validation.get('reason', 'SKIPPED_EMPTY')} | URL: {url} "
+                    f"(Queued {len(child_links)} child link(s))"
+                )
+                return False, child_links, "SKIPPED_EMPTY"
+
             # Extract Intelligent Title using 4-tier hierarchy (page heading -> menu -> metadata -> URL)
             menu_title_candidate = menu_meta.get("menu_title") if menu_meta else ""
             title = self.extractor.extract_title(soup, url, menu_title_candidate)
@@ -307,8 +322,6 @@ class WebsiteCrawler:
 
             collected_date = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
 
-            # Extract attachments to inspect PDF presence for content fingerprinting
-            attachments = self.extractor.extract_and_download_pdfs(soup, url, session=session)
             att_urls = [att.get("file_url") for att in attachments if att.get("file_url")]
 
             # Compute normalized SHA-256 fingerprint hash of page content & metadata
@@ -368,9 +381,6 @@ class WebsiteCrawler:
                         except Exception as wp_err:
                             logger.warning(f"Auto-sync exception for KB Item #{kb_id}: {wp_err}")
 
-                # Discover child article links for deep/recursive crawling
-                child_links = self.discover_knowledge_links(url, html_content)
-
                 return True, child_links, status_str
             return False, [], "FAILED"
         except Exception as e:
@@ -426,6 +436,7 @@ class WebsiteCrawler:
         added_count = 0
         updated_count = 0
         unchanged_count = 0
+        skipped_empty_count = 0
         error_count = 0
         current_depth = 1
 
@@ -454,8 +465,13 @@ class WebsiteCrawler:
                                 updated_count += 1
                             elif status_str == "UNCHANGED":
                                 unchanged_count += 1
+                        elif status_str == "SKIPPED_EMPTY":
+                            skipped_empty_count += 1
+                        else:
+                            error_count += 1
 
-                            # Add newly discovered article links inside section pages to next depth level
+                        # Always queue newly discovered child article links (including from SKIPPED_EMPTY category index pages)
+                        if success or status_str == "SKIPPED_EMPTY":
                             for child_url in child_links:
                                 if child_url not in visited_urls and child_url not in to_visit:
                                     next_level_urls.add(child_url)
@@ -468,8 +484,6 @@ class WebsiteCrawler:
                                             "subcategory": parent_meta.get("subcategory", ""),
                                             "hierarchy": parent_meta.get("hierarchy", "") + " > Child Article"
                                         }
-                        else:
-                            error_count += 1
                     except Exception as exc:
                         logger.error(f"Error processing page {url}: {exc}")
                         error_count += 1
@@ -485,10 +499,11 @@ class WebsiteCrawler:
             "added": added_count,
             "updated": updated_count,
             "unchanged": unchanged_count,
+            "skipped_empty": skipped_empty_count,
             "errors": error_count
         }
 
-        summary = f"Deep scrape completed for {name}. Total Scraped: {scraped_count} (New: {added_count}, Updated: {updated_count}, Unchanged: {unchanged_count}, Errors: {error_count}). Final Crawl Depth: {current_depth - 1}."
+        summary = f"Deep scrape completed for {name}. Total Scraped: {scraped_count} (New: {added_count}, Updated: {updated_count}, Unchanged: {unchanged_count}, Skipped Empty: {skipped_empty_count}, Errors: {error_count}). Final Crawl Depth: {current_depth - 1}."
         logger.info(summary)
         return scraped_count, summary, metrics
 

@@ -27,6 +27,7 @@ class DataExtractor:
             'cbdt': 'CBDT', 'cbic': 'CBIC', 'ita': 'ITA', 'ibc': 'IBC', 'itr': 'ITR',
             'icai': 'ICAI', 'icwai': 'ICWAI', 'icsi': 'ICSI', 'pf': 'PF', 'epf': 'EPF',
             'esi': 'ESI', 'esic': 'ESIC', 'emi': 'EMI', 'ipo': 'IPO', 'nri': 'NRI',
+            'pan': 'PAN', 'tan': 'TAN', 'din': 'DIN', 'cin': 'CIN', 'st': 'ST',
             'pan': 'PAN', 'tan': 'TAN', 'din': 'DIN', 'cin': 'CIN', 'sip': 'SIP', 'st': 'ST',
             'it': 'IT', 'f_e_m_a': 'FEMA'
         }
@@ -82,6 +83,53 @@ class DataExtractor:
             "business", "services", "company", "co", "finserv", "alliance",
             "private", "limited", "pvt", "ltd", "llp", "and", "the", "of"
         }
+        self._empty_data_patterns = [
+            re.compile(r'\bno\s+records?\s+(?:found|available|exist|exists|to\s+display|matching)\b', re.I),
+            re.compile(r'\bno\s+data\s+(?:found|available|exist|exists|to\s+display)\b', re.I),
+            re.compile(r'\bno\s+(?:notifications?|circulars?|bulletins?|updates?|items?|entries)\s+(?:found|available|to\s+display)\b', re.I),
+            re.compile(r'\bno\s+results?\s+(?:found|available|to\s+display)\b', re.I),
+            re.compile(r'\b(?:0|zero)\s+results?(?:\s+found)?\b', re.I),
+            re.compile(r'\b(?:0|zero)\s+records?(?:\s+found)?\b', re.I),
+            re.compile(r'\bno\s+information\s+(?:found|available)\b', re.I),
+            re.compile(r'\b(?:nothing|none)\s+found\b', re.I),
+            re.compile(r'\bno\s+matching\s+(?:records?|results?|data)\b', re.I),
+            re.compile(r'\bthere\s+(?:are|were)\s+no\s+(?:records?|results?|notifications?|circulars?|items?|entries|data)\b', re.I),
+        ]
+        self._placeholder_patterns = [
+            re.compile(r'\b(?:content|page|section|data|details|information)?\s*coming\s+soon\b', re.I),
+            re.compile(r'\b(?:site|website|page|section)?\s*under\s+construction\b', re.I),
+            re.compile(r'\b(?:site|website|page|section|temporarily)?\s*under\s+maintenance\b', re.I),
+            re.compile(r'\bdown\s+for\s+maintenance\b', re.I),
+            re.compile(r'\bwill\s+be\s+(?:updated|uploaded|available)\s+soon\b', re.I),
+        ]
+        self._soft_error_patterns = [
+            re.compile(r"server\s+error\s+in\s+['\"/\w\s.-]*\s+application", re.I),
+            re.compile(r'\bobject\s+reference\s+not\s+set(?:\s+to\s+an\s+instance\s+of\s+an\s+object)?\b', re.I),
+            re.compile(r'\b(?:error\s*404|404\s*[-–:]?\s*(?:not\s+found|page\s+not\s+found)|page\s+not\s+found)\b', re.I),
+            re.compile(r'\bthe\s+resource\s+(?:you\s+are\s+looking\s+for\s+)?cannot\s+be\s+found\b', re.I),
+            re.compile(r'\ban\s+error\s+occurred\s+while\s+processing\s+your\s+request\b', re.I),
+            re.compile(r'\b(?:runtime\s+error|internal\s+server\s+error|unhandled\s+exception|http\s+error\s+404)\b', re.I),
+        ]
+        self._validation_boilerplate_re = re.compile(
+            r'\b(?:'
+            r'notification\s*/\s*circular\s*search|notification\s+search|circular\s+search|'
+            r'advance[d]?\s+search|open\s+the\s+calendar\s+popup|from\s+date|to\s+date|'
+            r'please\s+select|sr\.?\s*no\.?|s\.?\s*no\.?|sl\.?\s*no\.?|particulars|'
+            r'action[s]?|search|reset|submit|clear|back|print|loading\.{0,3}|'
+            r'copyright(?:\s+all\s+rights\s+reserved)?|all\s+rights\s+reserved'
+            r')\b',
+            re.I
+        )
+        self._table_header_tokens = {
+            "sr. no.", "sr.no.", "sr no", "s.no.", "s. no.", "s no", "sl. no.", "sl no",
+            "serial no", "serial no.", "particulars", "description", "details", "detail",
+            "action", "actions", "view", "download", "downloads", "pdf", "word", "excel",
+            "title", "subject", "heading", "date", "published date", "effective date",
+            "notification no", "notification no.", "circular no", "circular no.",
+            "section / rule number", "section / rule number content", "link", "links",
+            "from date", "to date", "keyword", "keywords", "category", "sub category",
+            "search", "reset", "select", "please select", "status", "remarks"
+        }
 
     def _clean_whitespace(self, text):
         if not text:
@@ -115,6 +163,7 @@ class DataExtractor:
             if slug_converted:
                 t = slug_converted
 
+        # Normalize ALL-CAPS titles (>5 alpha chars) into readable Title Case preserving acronyms & Roman numerals
         # Normalize ALL-CAPS words (>3 chars with vowels, not known acronyms/Roman numerals) even inside mixed-case titles (e.g. 'Lumpsum CALCULATOR' -> 'Lumpsum Calculator')
         words = t.split()
         norm_words = []
@@ -296,6 +345,7 @@ class DataExtractor:
         if re.search(r'\b(?:january|february|march|april|may|june|july|august|september|october|november|december)\s+\d{4}\b', t_lower) and len(t.split()) <= 3:
             return True
 
+        # Calculator outputs like "Instalment Amount: RS.0", "Total Effective Capital: Rs.0", "Net Worth: Rs. 0"
         # Calculator outputs / form label dumps like "Instalment Amount: RS.0" or "Principal (Rs.): ROI (%):"
         if re.search(r':\s*(?:rs\.?\s*)?\d+', t_lower):
             return True
@@ -1072,5 +1122,380 @@ class DataExtractor:
 
         fingerprint_payload = f"{norm_html}|{t_clean}|{c_clean}|{n_clean}|{att_str}"
         return hashlib.sha256(fingerprint_payload.encode('utf-8')).hexdigest()
+
+    def _count_valid_attachments(self, attachments):
+        """Counts genuinely valid downloaded/accessible document attachments, ignoring failed fallbacks."""
+        if not attachments:
+            return 0
+        supported_exts = (".pdf", ".doc", ".docx", ".xls", ".xlsx", ".csv", ".zip", ".rar")
+        valid_count = 0
+        for att in attachments:
+            if not isinstance(att, dict):
+                continue
+            file_url = str(att.get("file_url") or "").strip()
+            file_name = str(att.get("file_name") or "").strip()
+            local_path = str(att.get("local_storage_path") or "").strip()
+            try:
+                file_size = int(att.get("file_size_bytes") or 0)
+            except (TypeError, ValueError):
+                file_size = 0
+
+            if not file_url and not local_path:
+                continue
+            # Failed downloads in _download_single_pdf() return local_storage_path="" and file_size_bytes=0
+            if file_size <= 0:
+                continue
+
+            name_or_url = (file_name or file_url).lower().split("?")[0]
+            if not (name_or_url.endswith(supported_exts) or ".pdf" in file_url.lower()):
+                continue
+
+            if local_path:
+                if os.path.exists(local_path):
+                    disk_size = os.path.getsize(local_path)
+                    if disk_size <= 0:
+                        continue
+                    # Reject HTML 404/error pages accidentally saved with a .pdf filename
+                    if name_or_url.endswith(".pdf"):
+                        try:
+                            with open(local_path, "rb") as fh:
+                                head = fh.read(64).lstrip().lower()
+                            if head.startswith((b"<!doctype", b"<html", b"<head", b"<body")):
+                                continue
+                        except Exception:
+                            pass
+                elif os.path.isabs(local_path) and os.path.exists(os.path.dirname(local_path)):
+                    # Path points to a real existing directory (like storage/pdfs) yet file does not exist
+                    continue
+
+            valid_count += 1
+        return valid_count
+
+    def _strip_interactive_controls(self, content_root):
+        """
+        Clones content_root and removes interactive form controls (<form>, <input>, <select>,
+        <button>, <label>, etc.) for pure content measurement without mutating the original soup.
+        Preserves non-form content wrapped inside ASP.NET page-level forms (form1 / aspnetform).
+        """
+        measure_root = BeautifulSoup(str(content_root), "html.parser")
+        has_form_controls = bool(measure_root.find(["form", "input", "select", "textarea", "button", "label"]))
+
+        # Remove interactive controls first
+        for tag in measure_root.find_all(["input", "select", "option", "textarea", "button", "label", "fieldset", "datalist"]):
+            tag.decompose()
+
+        # Remove or unwrap <form> elements safely
+        for form_tag in list(measure_root.find_all("form")):
+            if not getattr(form_tag, "attrs", None):
+                continue
+            form_id = str(form_tag.get("id", "")).lower()
+            form_name = str(form_tag.get("name", "")).lower()
+            is_aspnet_wrapper = bool(re.search(r'^(?:form1|aspnetform)$', form_id) or re.search(r'^(?:form1|aspnetform)$', form_name))
+
+            # Check if the form wraps substantial non-form prose or multi-row content
+            non_form_text = self._clean_whitespace(form_tag.get_text(" ", strip=True))
+            has_paragraphs_or_headings = len(form_tag.find_all(["p", "article", "h1", "h2", "h3"])) >= 2
+            if is_aspnet_wrapper or (len(non_form_text) >= 250 and has_paragraphs_or_headings):
+                form_tag.unwrap()
+            else:
+                form_tag.decompose()
+
+        return measure_root, has_form_controls
+
+    def _has_meaningful_table(self, measure_root):
+        """
+        Checks whether measure_root contains at least one genuine data table
+        with actual non-header, non-empty, non-search-form data rows.
+        """
+        if not measure_root:
+            return False, 0
+
+        total_data_rows = 0
+        for table in measure_root.find_all("table"):
+            t_class = " ".join(table.get("class", [])) if isinstance(table.get("class"), list) else str(table.get("class", ""))
+            t_id = str(table.get("id", ""))
+            if re.search(r'calendar|datepicker|radpicker|rctitle|search|pager|pagination|menu|nav', f"{t_class} {t_id}", re.I):
+                continue
+
+            # Skip outer layout wrapper tables that contain nested data tables
+            if table.find("table"):
+                continue
+
+            table_data_rows = 0
+            for tr in table.find_all("tr"):
+                if tr.find_parent("thead"):
+                    continue
+                if tr.find("table"):
+                    continue
+
+                cells = tr.find_all(["td", "th"])
+                if not cells:
+                    continue
+                # Skip rows consisting purely of <th> header cells
+                if all(c.name == "th" for c in cells):
+                    continue
+
+                cell_texts = []
+                non_link_cell_texts = []
+                for c in cells:
+                    c_txt = self._clean_whitespace(c.get_text(" ", strip=True))
+                    if not c_txt:
+                        continue
+                    c_low = c_txt.lower().rstrip(":.,;-")
+                    if c_low in {"view", "download", "pdf", "word", "excel", "action", "actions", "-", "--", "n/a"}:
+                        continue
+                    if re.match(r'^[\w\s]+:\s*(?:rs\.?\s*)?0+(?:\.0+)?\s*%?$', c_low):
+                        continue
+                    cell_texts.append(c_txt)
+
+                    c_clone = BeautifulSoup(str(c), "html.parser")
+                    for a_tag in c_clone.find_all("a"):
+                        a_tag.decompose()
+                    nl_txt = self._clean_whitespace(c_clone.get_text(" ", strip=True))
+                    if nl_txt:
+                        non_link_cell_texts.append(nl_txt)
+
+                if not cell_texts:
+                    continue
+
+                row_joined = " ".join(cell_texts).strip()
+                row_lower = row_joined.lower()
+
+                # Reject empty-state rows inside tables
+                if any(pat.search(row_joined) for pat in self._empty_data_patterns + self._placeholder_patterns + self._soft_error_patterns):
+                    continue
+
+                # Reject rows made solely of column headers or search-form labels
+                non_header_cells = [
+                    ct for ct in cell_texts
+                    if ct.lower().rstrip(":.,;") not in self._table_header_tokens
+                ]
+                if not non_header_cells:
+                    continue
+
+                # Single-cell table rows are often decorative wrappers unless they carry real multi-word content
+                meaningful_words = re.findall(r'[a-zA-Z0-9]{2,}', row_joined)
+                if len(cells) == 1 and len(meaningful_words) < 6:
+                    continue
+
+                # Require either non-link structured data or substantial multi-column row content
+                non_link_joined = " ".join(non_link_cell_texts).strip()
+                if len(cell_texts) >= 2 and (len(row_joined) >= 8 and len(meaningful_words) >= 2):
+                    # If all cells are links with zero non-link text (e.g. a 2-col link list with "Title | View"), avoid counting pure index rows unless non-link data exists
+                    if non_link_joined or len(cell_texts) >= 3:
+                        table_data_rows += 1
+                elif len(non_link_joined) >= 25 and len(meaningful_words) >= 4:
+                    table_data_rows += 1
+
+            total_data_rows += table_data_rows
+
+        return total_data_rows > 0, total_data_rows
+
+    def has_meaningful_data(self, soup, html_content="", attachments=None):
+        """
+        Validates whether a scraped page contains meaningful knowledge content,
+        genuine tabular data, or valid document attachments.
+        Returns a structured dict:
+            {
+                "is_valid": bool,
+                "status": "VALID" | "SKIPPED_EMPTY",
+                "reason": str,
+                "metrics": {...}
+            }
+        """
+        if soup is None and html_content:
+            soup = BeautifulSoup(html_content, "html.parser")
+
+        valid_att_count = self._count_valid_attachments(attachments)
+
+        if soup is None:
+            if valid_att_count > 0:
+                return {
+                    "is_valid": True,
+                    "status": "VALID",
+                    "reason": f"Valid page: {valid_att_count} valid attachment(s)",
+                    "metrics": {
+                        "char_count": 0, "word_count": 0, "unique_word_count": 0,
+                        "non_link_word_count": 0, "data_table_rows": 0,
+                        "valid_attachments": valid_att_count,
+                        "has_form_controls": False, "has_calendar_widget": False,
+                    }
+                }
+            return {
+                "is_valid": False,
+                "status": "SKIPPED_EMPTY",
+                "reason": "SKIPPED_EMPTY: Insufficient meaningful text",
+                "metrics": {
+                    "char_count": 0, "word_count": 0, "unique_word_count": 0,
+                    "non_link_word_count": 0, "data_table_rows": 0,
+                    "valid_attachments": 0,
+                    "has_form_controls": False, "has_calendar_widget": False,
+                }
+            }
+
+        has_calendar_widget = bool(
+            soup.find(class_=re.compile(r'radpicker|calendar|datepicker|rctitle', re.I))
+            or soup.find(id=re.compile(r'calendar|datepicker|datefrom|dateto', re.I))
+        )
+
+        # Isolate main content without mutating the caller's soup
+        _, content_root = self._clean_soup_for_content(soup)
+        measure_root, has_form_controls = self._strip_interactive_controls(content_root)
+
+        # Detect calculator/utility cues before stripping calculator output placeholders
+        raw_content_text = self._clean_whitespace(content_root.get_text(" ", strip=True))
+        is_calculator_like = bool(
+            has_form_controls and re.search(r'\b(?:calculator|calculate|instalment|emi|maturity\s+amount|interest\s+amount)\b', raw_content_text, re.I)
+        )
+
+        # Extract measurement text after removing interactive form controls
+        raw_measured_text = self._clean_whitespace(measure_root.get_text(" ", strip=True))
+
+        # Check soft-error, placeholder, and empty-data patterns
+        matched_soft_error = any(p.search(raw_measured_text) for p in self._soft_error_patterns)
+        matched_placeholder = any(p.search(raw_measured_text) for p in self._placeholder_patterns)
+        matched_empty_data = any(p.search(raw_measured_text) for p in self._empty_data_patterns)
+
+        # Also check <title> for soft-404 / server error indicators
+        html_title_text = self._clean_whitespace(soup.title.get_text(" ", strip=True)) if soup.title else ""
+        if html_title_text and any(p.search(html_title_text) for p in self._soft_error_patterns):
+            matched_soft_error = True
+
+        # Strip matched empty/placeholder/error phrases and residual UI boilerplate to measure true content
+        residual_text = raw_measured_text
+        for pat in (self._soft_error_patterns + self._placeholder_patterns + self._empty_data_patterns):
+            residual_text = pat.sub(" ", residual_text)
+        residual_text = self._validation_boilerplate_re.sub(" ", residual_text)
+        # Strip calculator zero-value placeholders like "Instalment Amount: Rs. 0" or "Net Worth: Rs.0"
+        residual_text = re.sub(r'\b[a-zA-Z\s/()%.-]{2,40}:\s*(?:rs\.?\s*)?0+(?:\.0+)?\s*%?', ' ', residual_text, flags=re.I)
+        residual_text = re.sub(r'\s+', ' ', residual_text).strip(" -:|•·»›«‹*/.,;")
+
+        words = re.findall(r"[a-zA-Z0-9]{2,}", residual_text)
+        char_count = len(residual_text)
+        word_count = len(words)
+        unique_word_count = len({w.lower() for w in words})
+
+        # Measure non-link text (helps distinguish link-only category index pages from real articles)
+        link_count = len(measure_root.find_all("a", href=True))
+        link_text_root = BeautifulSoup(str(measure_root), "html.parser")
+        link_chars = 0
+        for a_tag in link_text_root.find_all("a"):
+            link_chars += len(self._clean_whitespace(a_tag.get_text(" ", strip=True)))
+            a_tag.decompose()
+        non_link_text = self._clean_whitespace(link_text_root.get_text(" ", strip=True))
+        non_link_text = self._validation_boilerplate_re.sub(" ", non_link_text)
+        non_link_text = re.sub(r'\s+', ' ', non_link_text).strip(" -:|•·»›«‹*/.,;")
+        non_link_words = len(re.findall(r"[a-zA-Z0-9]{2,}", non_link_text))
+        total_pre_link_chars = max(1, len(raw_measured_text))
+        link_char_ratio = link_chars / total_pre_link_chars
+
+        # Check meaningful tabular data
+        has_table, data_table_rows = self._has_meaningful_table(measure_root)
+
+        metrics = {
+            "char_count": char_count,
+            "word_count": word_count,
+            "unique_word_count": unique_word_count,
+            "non_link_word_count": non_link_words,
+            "data_table_rows": data_table_rows,
+            "valid_attachments": valid_att_count,
+            "has_form_controls": has_form_controls,
+            "has_calendar_widget": has_calendar_widget,
+        }
+
+        # Rule C: Valid downloaded document/PDF attachments always qualify
+        if valid_att_count > 0:
+            return {
+                "is_valid": True,
+                "status": "VALID",
+                "reason": f"Valid page: {valid_att_count} valid attachment(s)",
+                "metrics": metrics,
+            }
+
+        has_sufficient_text = (char_count >= 100 and word_count >= 15 and unique_word_count >= 10)
+
+        # Reject pages whose remaining meaningful content is essentially a soft-error, placeholder, or empty-state message
+        if not has_table and not has_sufficient_text:
+            if matched_soft_error:
+                return {
+                    "is_valid": False,
+                    "status": "SKIPPED_EMPTY",
+                    "reason": "SKIPPED_EMPTY: Soft-404 or server error",
+                    "metrics": metrics,
+                }
+            if matched_placeholder:
+                return {
+                    "is_valid": False,
+                    "status": "SKIPPED_EMPTY",
+                    "reason": "SKIPPED_EMPTY: Placeholder content",
+                    "metrics": metrics,
+                }
+            if matched_empty_data:
+                return {
+                    "is_valid": False,
+                    "status": "SKIPPED_EMPTY",
+                    "reason": "SKIPPED_EMPTY: Empty ASP.NET result page",
+                    "metrics": metrics,
+                }
+
+        # Soft-error pages returning HTTP 200 (e.g. ASP.NET stack trace) even if longer than 100 chars:
+        # Reject if soft error is detected and there are no data tables and non-error prose is still short or stack-trace dominated
+        if matched_soft_error and not has_table:
+            if re.search(r'(?:stack\s+trace|exception\s+details|source\s+error|version\s+information|microsoft\s+\.net\s+framework)', raw_measured_text, re.I) or char_count < 250:
+                return {
+                    "is_valid": False,
+                    "status": "SKIPPED_EMPTY",
+                    "reason": "SKIPPED_EMPTY: Soft-404 or server error",
+                    "metrics": metrics,
+                }
+
+        # Rule B: Genuine tabular data qualifies
+        if has_table:
+            return {
+                "is_valid": True,
+                "status": "VALID",
+                "reason": f"Valid page: {data_table_rows} meaningful data table row(s)",
+                "metrics": metrics,
+            }
+
+        # Edge Case: Category index page with child links only and no actual article prose
+        is_link_only_index = (link_count >= 2 and link_char_ratio >= 0.75 and non_link_words < 15)
+        if is_link_only_index:
+            return {
+                "is_valid": False,
+                "status": "SKIPPED_EMPTY",
+                "reason": "SKIPPED_EMPTY: Category index page with links only (no article content)",
+                "metrics": metrics,
+            }
+
+        # Rule A: Meaningful textual content qualifies
+        if has_sufficient_text:
+            return {
+                "is_valid": True,
+                "status": "VALID",
+                "reason": f"Valid page: {char_count} meaningful chars, {word_count} words",
+                "metrics": metrics,
+            }
+
+        # Otherwise skip with descriptive reason
+        if has_form_controls and has_calendar_widget:
+            skip_reason = "SKIPPED_EMPTY: Only search form and calendar detected"
+        elif is_calculator_like:
+            skip_reason = "SKIPPED_EMPTY: Only interactive calculator controls detected"
+        elif has_form_controls:
+            skip_reason = "SKIPPED_EMPTY: Only search form or interactive controls detected"
+        elif has_calendar_widget:
+            skip_reason = "SKIPPED_EMPTY: Only calendar widget detected"
+        elif word_count > 0:
+            skip_reason = "SKIPPED_EMPTY: Insufficient meaningful text"
+        else:
+            skip_reason = "SKIPPED_EMPTY: No meaningful table or attachments"
+
+        return {
+            "is_valid": False,
+            "status": "SKIPPED_EMPTY",
+            "reason": skip_reason,
+            "metrics": metrics,
+        }
 
 
