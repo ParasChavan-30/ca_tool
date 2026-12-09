@@ -317,15 +317,25 @@ class WebsiteCrawler:
 
             logger.info(f"[VALIDATION_PASS] {diag_msg}")
 
-            # Extract Intelligent Title using 4-tier hierarchy (page heading -> menu -> metadata -> URL)
+            # Extract Intelligent Title using multi-source relevance ranking & validation
             menu_title_candidate = menu_meta.get("menu_title") if menu_meta else ""
-            title = self.extractor.extract_title(soup, url, menu_title_candidate)
+            title_diag = self.extractor.extract_title_with_diagnostics(soup, url, menu_title_candidate)
+            title = title_diag["title"]
 
             # Classify Authority / Category: prioritize menu hierarchy metadata
             if menu_meta and menu_meta.get("category"):
                 category = menu_meta["category"]
             else:
                 category = self.extractor.classify_category(title, soup.get_text(), url)
+
+            cand_summary = ", ".join(f"{s}:'{t[:40]}'({sc})" for sc, s, t in (title_diag.get("candidates") or [])[:5])
+            rej_summary = ", ".join(f"{s}:'{t[:30]}'[{r}]" for t, s, r in (title_diag.get("rejected") or [])[:5])
+            logger.info(
+                f"[TITLE_RESOLUTION] source={source_label} | category={category} | url={url} | "
+                f"selected='{title}' | selected_source={title_diag.get('source')} | "
+                f"used_fallback={title_diag.get('used_fallback')} | "
+                f"candidates=[{cand_summary}] | rejected=[{rej_summary}]"
+            )
 
             # Extract Extended Fields: Notification Number, Summary, Published Date
             notification_number = self.extractor.extract_notification_number(title, html_content)

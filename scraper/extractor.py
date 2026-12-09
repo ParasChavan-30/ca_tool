@@ -54,7 +54,39 @@ class DataExtractor:
             "pdf", "word", "excel", "open the calendar popup", "open the calendar popup.",
             "section / rule number", "section / rule number content", "sr. no.", "s.no.",
             "particulars", "description", "action", "actions", "form library", "overview",
-            "introduction", "related links", "apply here"
+            "introduction", "related links", "related services", "related articles",
+            "related posts", "popular posts", "recent posts", "featured services",
+            "our vision", "apply here",
+            # HTML / CSS structural and layout labels when appearing standalone
+            "class", "classes", "container", "containers", "row", "rows", "col", "cols",
+            "column", "columns", "wrapper", "wrap", "section", "sections", "header",
+            "footer", "nav", "navbar", "sidebar", "topbar", "div", "span", "table",
+            "thead", "tbody", "tfoot", "tr", "td", "th", "form", "input", "select",
+            "button", "label", "fieldset", "legend", "iframe", "article", "aside",
+            "widget", "panel", "card", "box", "block", "grid", "list", "item", "items",
+            "title", "heading", "subheading", "subtitle", "caption", "body", "text",
+            "data", "value", "values", "result", "results", "group", "division",
+            "sub-class", "subclass", "content", "contents", "placeholder", "sample",
+            "test", "null", "undefined", "none", "n/a", "na"
+        }
+        self._html_tag_names = {
+            "html", "head", "body", "div", "span", "p", "a", "ul", "ol", "li",
+            "table", "thead", "tbody", "tfoot", "tr", "th", "td", "h1", "h2",
+            "h3", "h4", "h5", "h6", "form", "input", "select", "option",
+            "textarea", "button", "label", "fieldset", "legend", "section",
+            "article", "aside", "header", "footer", "nav", "main", "img",
+            "svg", "iframe", "script", "style", "meta", "link"
+        }
+        self._css_selector_re = re.compile(
+            r'^(?:\.[a-z_-][a-z0-9_-]*|#[a-z_-][a-z0-9_-]*|'
+            r'(?:col|row|btn|nav|modal|card|container|wrapper|flex|grid|bg|text|border|d|w|h|p|m|px|py|mx|my)-[a-z0-9-]+|'
+            r'(?:main|page|content|nav|header|footer|side|top|sub|inner|outer|card|form|table|btn|list)[-_](?:wrapper|wrap|container|box|area|panel|menu|bar|header|footer|body|row|col|item|title|heading|holder|fluid))$',
+            re.I
+        )
+        self._stopword_tokens = {
+            "a", "an", "the", "of", "and", "or", "for", "in", "on", "to", "with",
+            "by", "from", "at", "as", "is", "are", "was", "were", "be", "under",
+            "into", "this", "that", "these", "those", "all", "any", "new"
         }
         # Broad category/index labels that should yield to any specific document/section title
         self.broad_category_labels = {
@@ -180,6 +212,9 @@ class DataExtractor:
         all_caps_title = bool(alpha_only and alpha_only.isupper() and len(alpha_only) > 5)
         for idx, w in enumerate(words):
             core = w.strip(".,:;()[]{}\"'")
+            if not core:
+                norm_words.append(w)
+                continue
             prefix = w[:len(w) - len(w.lstrip(".,:;()[]{}\"'"))]
             suffix = w[len(w.rstrip(".,:;()[]{}\"'")):]
             c_lower = core.lower()
@@ -198,6 +233,7 @@ class DataExtractor:
                 new_core = core
             norm_words.append(f"{prefix}{new_core}{suffix}")
         t = " ".join(norm_words)
+        t = re.sub(r'\s+:\s+', ': ', t)
 
         return re.sub(r'\s+', ' ', t).strip()
 
@@ -318,50 +354,97 @@ class DataExtractor:
 
         return False
 
-    def is_generic_or_widget(self, text, default_url="", brand_info=None):
-        """Checks if a string is a generic heading, website branding/domain, navigation artifact, or date picker widget."""
+    def get_title_rejection_reason(self, text, default_url="", brand_info=None):
+        """
+        Context-aware validation returning '' if title is valid, or a descriptive
+        rejection reason if the candidate is an HTML/CSS token, generic label,
+        branding-only string, widget artifact, or incomplete fragment.
+        """
         if not text:
-            return True
+            return "empty"
         t = self._clean_whitespace(text)
         t = re.sub(r'^[\s\-_:|•·»›«‹*/]+|[\s\-_:|•·»›«‹*/]+$', '', t).strip()
         if len(t) < 2 or len(t) > 180:
-            return True
+            return "invalid_length"
 
         t_lower = t.lower().rstrip(":.,;!")
         # Reject pure numbers or symbol-only placeholders like "--%" or "---"
         if not re.search(r'[a-zA-Z]{2,}', t):
-            return True
+            return "no_alpha_chars"
 
-        if t_lower in self.generic_titles or t.lower() in self.generic_titles:
-            return True
+        # Reject HTML attribute snippets like class="container" or <div ...>
+        if re.search(r'\b(?:class|id|style|href|src)\s*=\s*["\']', t_lower) or re.search(r'<\s*/?\s*[a-z][a-z0-9]*\b', t_lower):
+            return "html_markup_or_attribute"
+
+        # Reject empty-state, placeholder, and soft-error messages masquerading as titles
+        if len(t) <= 120 and (
+            any(p.search(t) for p in (self._empty_data_patterns + self._placeholder_patterns + self._soft_error_patterns))
+            or re.search(r'\bno\s+(?:records?|data|results?|notifications?|circulars?|items?|entries)\s+to\s+(?:display|show)\b', t_lower)
+        ):
+            return "empty_placeholder_or_error_message"
+
+        # Reject explicit CSS selectors / framework utility classes (e.g. .main-wrapper, #content-box, col-md-12)
+        if self._css_selector_re.match(t.strip()):
+            return "css_selector_or_utility_class"
+        # Reject multi-token CSS class strings where every token is a CSS class/kebab/BEM identifier
+        raw_tokens = t.strip().split()
+        if 1 <= len(raw_tokens) <= 4 and all(
+            (tok.startswith((".", "#")) or ("-" in tok and not re.search(r'\d{4}', tok)) or "__" in tok)
+            and re.fullmatch(r'[.#]?[a-z][a-z0-9_-]*', tok)
+            and any(k in tok.lower() for k in ("col-", "row-", "btn-", "nav-", "container", "wrapper", "wrap", "header", "footer", "sidebar", "card-", "modal-", "flex-", "grid-"))
+            for tok in raw_tokens
+        ):
+            return "css_selector_or_utility_class"
+
+        if t_lower in self._html_tag_names or t_lower in self.generic_titles or t.lower() in self.generic_titles:
+            return "generic_or_layout_keyword"
+
+        # Reject layout/structural token + number alone (e.g. "Row 1", "Column 2", "Container 3")
+        if re.fullmatch(r'(?:class|container|row|col|column|wrapper|div|span|table|card|panel|box|block|item)\s*\d*', t_lower):
+            return "generic_or_layout_keyword"
+
         if "notification/circular search" in t_lower or "notificationdetail" in t_lower:
-            return True
+            return "generic_search_or_detail_label"
         if re.match(r'^welcome\s+to\b', t_lower) and len(t.split()) <= 8:
-            return True
+            return "generic_welcome_banner"
 
         t_slug = re.sub(r'[^a-z0-9]', '', t_lower)
         if t_slug in {'notificationdetail', 'notificationdetails', 'notificationsearch', 'circularsearch', 'advancesearch', 'advancedsearch', 'opensthecalendarpopup', 'openthecalendarpopup'}:
-            return True
+            return "generic_search_or_detail_label"
+
+        # Reject incomplete single-stopword or dangling conjunction fragments
+        alpha_words = re.findall(r'[a-zA-Z]+', t_lower)
+        if len(alpha_words) == 1 and alpha_words[0] in self._stopword_tokens:
+            return "incomplete_fragment"
+        if len(alpha_words) >= 2 and re.search(r'\b(?:of|and|the|for|in|on|to|with|under|by)\s*$', t_lower) and len(t) < 20:
+            return "incomplete_fragment"
 
         if self._is_pure_branding(t, default_url=default_url, brand_info=brand_info):
-            return True
+            return "pure_branding_or_domain"
 
-        # Calendar date picker artifacts like <<<November 2026>>>, &lt;&lt;&lt;November 2026&gt;&gt;&gt;, << < December 2026 > >>
+        # Calendar date picker artifacts like <<<November 2026>>>, &lt;&lt;&lt;November 2026&gt;&gt;&gt;
         if re.search(r'(<|&lt;)+.*?(>|&gt;)+', str(text), re.I):
-            return True
+            return "calendar_widget"
         if re.match(r'^(?:january|february|march|april|may|june|july|august|september|october|november|december)\s+\d{4}$', t_lower):
-            return True
+            return "calendar_widget"
         if re.search(r'\b(?:january|february|march|april|may|june|july|august|september|october|november|december)\s+\d{4}\b', t_lower) and len(t.split()) <= 3:
-            return True
+            return "calendar_widget"
 
-        # Calculator outputs like "Instalment Amount: RS.0", "Total Effective Capital: Rs.0", "Net Worth: Rs. 0"
-        # Calculator outputs / form label dumps like "Instalment Amount: RS.0" or "Principal (Rs.): ROI (%):"
+        # Calculator outputs / form label dumps
         if re.search(r':\s*(?:rs\.?\s*)?\d+', t_lower):
-            return True
-        if t.count(":") >= 2 or re.search(r'\b(?:please select|investment amount|maturity amount)\s*:', t_lower):
-            return True
+            return "calculator_output_widget"
+        if (
+            t.count(":") >= 3
+            or (t.count(":") == 2 and " - " not in t and not re.search(r'\b(?:section|division|chapter|part|article|rule|notification|circular)\b', t_lower))
+            or re.search(r'\b(?:please select|investment amount|maturity amount)\s*:', t_lower)
+        ):
+            return "calculator_output_widget"
 
-        return False
+        return ""
+
+    def is_generic_or_widget(self, text, default_url="", brand_info=None):
+        """Checks if a string is a generic heading, HTML/CSS layout token, website branding/domain, navigation artifact, or widget."""
+        return bool(self.get_title_rejection_reason(text, default_url=default_url, brand_info=brand_info))
 
     def _split_compound_title(self, raw_title, default_url="", brand_info=None):
         """
@@ -523,14 +606,45 @@ class DataExtractor:
                     sec_text = sec_text[:95].rsplit(" ", 1)[0].rstrip(" ,;:-") + "..."
                 parent_singular = re.sub(r'\brules\b', 'rule', re.sub(r'\bacts\b', 'act', parent_label.lower())) if parent_label else ""
                 sec_singular = re.sub(r'\brules\b', 'rule', re.sub(r'\bacts\b', 'act', sec_text.lower()))
-                if parent_label and not self.is_generic_or_widget(parent_label, default_url, brand_info) and parent_label.lower() not in sec_text.lower() and parent_singular not in sec_singular:
+                parent_alnum = re.sub(r'[^a-z0-9\s]', ' ', parent_singular)
+                sec_alnum = re.sub(r'[^a-z0-9\s]', ' ', sec_singular)
+                parent_alnum = re.sub(r'\s+', ' ', parent_alnum).strip()
+                sec_alnum = re.sub(r'\s+', ' ', sec_alnum).strip()
+                if parent_label and not self.is_generic_or_widget(parent_label, default_url, brand_info) and parent_alnum not in sec_alnum:
                     combined = f"{parent_label} - {sec_text}"
                 else:
-                    combined = parent_label if (parent_singular and parent_singular == sec_singular) else sec_text
+                    combined = sec_text if (len(sec_text) >= len(parent_label) and parent_alnum and parent_alnum in sec_alnum) else (parent_label or sec_text)
                 if not self.is_generic_or_widget(combined, default_url, brand_info):
                     results.append((combined, 84))
 
-        # 3. Notification / Circular subject lines in first ~1200 chars of content
+        # 3. Prominent table section/banner header rows (e.g. colspan="2+" or bold section/division banner at top of data table)
+        for tbl in content_root.find_all("table", limit=6):
+            if tbl.find("table"):
+                continue
+            banner_parts = []
+            for tr in tbl.find_all("tr", limit=4):
+                cells = tr.find_all(["td", "th"])
+                if len(cells) == 1:
+                    cell = cells[0]
+                    try:
+                        colspan_val = int(cell.get("colspan") or 1)
+                    except (TypeError, ValueError):
+                        colspan_val = 1
+                    has_bold = bool(cell.find(["b", "strong", "h1", "h2", "h3", "h4"]) or cell.name == "th")
+                    raw_banner = self._clean_whitespace(cell.get_text(" ", strip=True))
+                    norm_banner = self.normalize_title_text(raw_banner)
+                    if (colspan_val >= 2 or has_bold) and norm_banner and 4 <= len(norm_banner) <= 150:
+                        if not self.is_generic_or_widget(norm_banner, default_url, brand_info):
+                            banner_parts.append(norm_banner)
+            if banner_parts:
+                if len(banner_parts) >= 2 and len(banner_parts[0]) + len(banner_parts[1]) <= 130:
+                    results.append((f"{banner_parts[0]} - {banner_parts[1]}", 82))
+                results.append((banner_parts[0], 80))
+                if len(banner_parts) >= 2:
+                    results.append((banner_parts[1], 79))
+                break
+
+        # 4. Notification / Circular subject lines in first ~1200 chars of content
         content_lines = [self._clean_whitespace(line) for line in content_root.get_text("\n", strip=True).splitlines() if line.strip()]
         for line in content_lines[:15]:
             subj_match = re.match(r'^(?:subject|sub|title)\s*[:\-]\s*(.+)$', line, re.I)
@@ -543,13 +657,13 @@ class DataExtractor:
                 if cand and not self.is_generic_or_widget(cand, default_url, brand_info):
                     results.append((cand, 76))
 
-        # 4. Prominent top <b> / <strong> inside content_root
-        for b_tag in content_root.find_all(["b", "strong"], limit=5):
-            if b_tag.find_parent(["nav", "header", "footer"]):
+        # 5. Prominent top <b> / <strong> inside content_root (skipping generic labels like 'Note:')
+        for b_tag in content_root.find_all(["b", "strong"], limit=8):
+            if b_tag.find_parent(["nav", "header", "footer", "aside"]):
                 continue
             cand = self.normalize_title_text(b_tag.get_text(" ", strip=True))
             if cand and 6 <= len(cand) <= 140 and not self.is_generic_or_widget(cand, default_url, brand_info):
-                results.append((cand, 64))
+                results.append((cand, 76))
                 break
 
         return results
@@ -570,27 +684,24 @@ class DataExtractor:
             if len(txt) > 100:
                 txt = txt[:100].rsplit(" ", 1)[0].rstrip(" ,;:-")
             txt = self.normalize_title_text(txt)
+            if txt and txt.endswith(".") and not re.search(r'\b(?:ltd|co|no|etc|inc|pvt|llp|rs|u/s)\.$', txt, re.I):
+                txt = txt.rstrip(". ").strip()
             if txt and not self.is_generic_or_widget(txt, default_url, brand_info):
                 return txt
         return ""
 
-    def extract_title(self, soup, default_url="", menu_title=""):
+    def extract_title_with_diagnostics(self, soup, default_url="", menu_title=""):
         """
-        Dynamic, website-independent multi-source title resolution system.
-        Evaluates and scores candidates from:
-        1. Main page H1 and semantic title elements
-        2. Other headings (H2, H3, H4)
-        3. Document / notification / law section headings in content
-        4. Navigation menu title & breadcrumbs
-        5. HTML <title> (with branding/domain stripping)
-        6. Open Graph / Twitter / Meta titles & JSON-LD
-        7. Intelligent URL slug hierarchy & content-based fallback
+        Dynamic, website-independent multi-source title resolution system with
+        context-aware invalid-title rejection, content-relevance ranking, controlled
+        fallbacks, and structured diagnostic metadata.
         """
         brand_info = self._extract_site_brand_info(soup, default_url)
-        candidates = []  # list of (score, order_idx, title_str)
+        raw_candidates = []  # list of (base_score, order_idx, source_name, in_content_root, title_str)
+        rejected = []        # list of (raw_text, source_name, reason)
         order_counter = 0
 
-        def add_candidate(raw_text, base_score, allow_compound=True):
+        def add_candidate(raw_text, base_score, source_name="unknown", allow_compound=True, in_content=True):
             nonlocal order_counter
             if not raw_text:
                 return
@@ -598,7 +709,6 @@ class DataExtractor:
             if allow_compound:
                 split_parts, dropped_any = self._split_compound_title(raw_text, default_url, brand_info)
                 if dropped_any and split_parts:
-                    # Prefer stripped content parts when a branding/generic segment was removed
                     texts = split_parts
                 elif full_norm and not self.is_generic_or_widget(full_norm, default_url, brand_info):
                     texts = [full_norm] + [p for p in split_parts if p != full_norm]
@@ -607,72 +717,113 @@ class DataExtractor:
             else:
                 texts = [full_norm] if full_norm else []
 
+            if not texts and full_norm:
+                rej_reason = self.get_title_rejection_reason(full_norm, default_url, brand_info) or "rejected_compound"
+                rejected.append((full_norm[:80], source_name, rej_reason))
+                return
+
             for idx, cand in enumerate(texts):
-                if not cand or self.is_generic_or_widget(cand, default_url, brand_info):
+                if not cand:
+                    continue
+                rej_reason = self.get_title_rejection_reason(cand, default_url, brand_info)
+                if rej_reason:
+                    rejected.append((cand[:80], source_name, rej_reason))
                     continue
                 score = base_score - (idx * 2)
                 if cand.lower() in self.broad_category_labels:
                     score -= 35
                 order_counter += 1
-                candidates.append((score, -order_counter, cand))
+                raw_candidates.append((score, -order_counter, source_name, in_content, cand))
 
         def _is_heading_block(elem):
+            if elem.find_parent(["nav", "footer", "aside"]):
+                return False
             if elem.find(["table", "ul", "ol", "form", "input", "select", "textarea", "button"]):
                 return False
             raw = self._clean_whitespace(elem.get_text(" ", strip=True))
             return bool(raw) and len(raw) <= 250
 
+        content_keywords = set()
         if soup:
             soup_clean, content_root = self._clean_soup_for_content(soup)
+            measure_root, _ = self._strip_interactive_controls(content_root)
+            body_no_headings = BeautifulSoup(str(measure_root), "html.parser")
+            for htag in body_no_headings.find_all(["h1", "h2", "h3", "h4", "h5", "h6"]):
+                htag.decompose()
+            body_text_clean = self._clean_whitespace(body_no_headings.get_text(" ", strip=True)).lower()
+            content_keywords = {
+                w for w in re.findall(r'[a-z0-9]{3,}', body_text_clean)
+                if w not in self._stopword_tokens
+            }
+            if len(content_keywords) < 5:
+                full_body_text = self._clean_whitespace(measure_root.get_text(" ", strip=True)).lower()
+                content_keywords = {
+                    w for w in re.findall(r'[a-z0-9]{3,}', full_body_text)
+                    if w not in self._stopword_tokens
+                }
 
             # 1. Main page H1 (content_root first, then soup_clean)
             for h1 in content_root.find_all("h1"):
                 if _is_heading_block(h1):
-                    add_candidate(h1.get_text(" ", strip=True), 100)
-            if not any(c[0] >= 90 for c in candidates):
+                    add_candidate(h1.get_text(" ", strip=True), 100, "h1_content", in_content=True)
+            if not any(c[0] >= 90 for c in raw_candidates):
                 for h1 in soup_clean.find_all("h1"):
                     if _is_heading_block(h1):
-                        add_candidate(h1.get_text(" ", strip=True), 98)
+                        add_candidate(h1.get_text(" ", strip=True), 95, "h1_page", in_content=False)
 
             # 2. Semantic content heading classes
             for elem in content_root.find_all(class_=re.compile(r'page[-_]?title|entry[-_]?title|post[-_]?title|article[-_]?title|doc[-_]?title|content[-_]?heading|main[-_]?heading', re.I)):
                 if _is_heading_block(elem):
-                    add_candidate(elem.get_text(" ", strip=True), 92)
+                    add_candidate(elem.get_text(" ", strip=True), 92, "semantic_heading", in_content=True)
 
             # 3. Other meaningful page headings (H2, H3, H4)
             for tag_name, weight in [("h2", 84), ("h3", 76), ("h4", 68)]:
                 for elem in content_root.find_all(tag_name):
                     if _is_heading_block(elem):
-                        add_candidate(elem.get_text(" ", strip=True), weight)
+                        add_candidate(elem.get_text(" ", strip=True), weight, f"{tag_name}_content", in_content=True)
                 for elem in soup_clean.find_all(tag_name):
                     if _is_heading_block(elem):
-                        add_candidate(elem.get_text(" ", strip=True), weight - 2)
+                        add_candidate(elem.get_text(" ", strip=True), weight - 4, f"{tag_name}_page", in_content=False)
 
-            # 4. Document / notification / law headings inside main content
+            # 4. Document / notification / law / table-banner headings inside main content
             for doc_title, doc_score in self._extract_document_or_law_heading(content_root, default_url, brand_info):
-                add_candidate(doc_title, doc_score, allow_compound=False)
+                add_candidate(doc_title, doc_score, "doc_or_table_heading", allow_compound=False, in_content=True)
 
             # 5. Breadcrumbs
             breadcrumb = soup.find(class_=re.compile(r'breadcrumb', re.I)) or soup.find("nav", attrs={"aria-label": re.compile(r'breadcrumb', re.I)})
             if breadcrumb:
                 bc_items = [li.get_text(" ", strip=True) for li in breadcrumb.find_all(['li', 'a', 'span'])]
-                meaningful_bc = [
-                    self.normalize_title_text(i) for i in bc_items
-                    if not self.is_generic_or_widget(i, default_url, brand_info)
-                ]
+                meaningful_bc = []
+                for item_bc in bc_items:
+                    norm_bc = self.normalize_title_text(item_bc)
+                    rej_bc = self.get_title_rejection_reason(norm_bc, default_url, brand_info)
+                    if not rej_bc:
+                        meaningful_bc.append(norm_bc)
+                    elif norm_bc:
+                        rejected.append((norm_bc[:80], "breadcrumb", rej_bc))
                 if meaningful_bc:
-                    add_candidate(meaningful_bc[-1], 74, allow_compound=False)
+                    add_candidate(meaningful_bc[-1], 74, "breadcrumb", allow_compound=False, in_content=False)
 
             # 6. Navigation menu title (if supplied from Knowledge Bank menu discovery)
             if menu_title:
-                add_candidate(menu_title, 80, allow_compound=False)
+                add_candidate(menu_title, 80, "menu_title", allow_compound=False, in_content=False)
 
             # 7. HTML <title> tag (always split branding/domain segments)
             if soup.title and soup.title.get_text(strip=True):
                 raw_html_title = soup.title.get_text(" ", strip=True)
-                title_parts, _ = self._split_compound_title(raw_html_title, default_url, brand_info)
+                title_parts, dropped_any_t = self._split_compound_title(raw_html_title, default_url, brand_info)
+                if dropped_any_t:
+                    for raw_seg in re.split(r'\s*(?:\||–|—|::|»|•)\s*|\s+-\s+', self._clean_whitespace(raw_html_title)):
+                        norm_seg = self.normalize_title_text(raw_seg)
+                        if norm_seg:
+                            rej_seg = self.get_title_rejection_reason(norm_seg, default_url, brand_info)
+                            if rej_seg:
+                                rejected.append((norm_seg[:80], "html_title", rej_seg))
+                if not title_parts and not dropped_any_t:
+                    rej_t = self.get_title_rejection_reason(raw_html_title, default_url, brand_info) or "rejected_html_title"
+                    rejected.append((self._clean_whitespace(raw_html_title)[:80], "html_title", rej_t))
                 for idx, part in enumerate(title_parts):
-                    add_candidate(part, 72 - (idx * 2), allow_compound=False)
+                    add_candidate(part, 72 - (idx * 2), "html_title", allow_compound=False, in_content=False)
 
             # 8. Open Graph, Twitter, and Meta titles
             meta_specs = [
@@ -688,7 +839,7 @@ class DataExtractor:
             for attr_key, attr_val, weight in meta_specs:
                 m = soup.find("meta", attrs={attr_key: re.compile(f"^{re.escape(attr_val)}$", re.I)})
                 if m and m.get("content"):
-                    add_candidate(m.get("content"), weight)
+                    add_candidate(m.get("content"), weight, f"meta_{attr_val}", in_content=False)
 
             # 9. JSON-LD article/webpage headline
             for script in soup.find_all("script", type="application/ld+json"):
@@ -703,40 +854,81 @@ class DataExtractor:
                             continue
                         for k in ("headline", "name"):
                             if isinstance(obj.get(k), str):
-                                add_candidate(obj[k], 67)
+                                add_candidate(obj[k], 67, "json_ld", in_content=False)
                 except Exception:
                     pass
         else:
             content_root = None
 
         if not soup and menu_title:
-            add_candidate(menu_title, 80, allow_compound=False)
+            add_candidate(menu_title, 80, "menu_title", allow_compound=False, in_content=False)
 
-        # 10. URL slug fallback
+        # 10. URL slug fallback (ignore bare broad category folder names when no specific slug exists)
         if default_url:
             clean_url_title = self.extract_title_from_url(default_url)
-            if clean_url_title and not self.is_generic_or_widget(clean_url_title, default_url, brand_info):
-                add_candidate(clean_url_title, 50, allow_compound=False)
+            if clean_url_title and clean_url_title.lower() not in self.broad_category_labels:
+                add_candidate(clean_url_title, 50, "url_slug", allow_compound=False, in_content=False)
 
         # 11. Content-based fallback when no structured title was valid
-        if not candidates and content_root is not None:
+        used_fallback = False
+        if not raw_candidates and content_root is not None:
             fb = self._extract_content_fallback(content_root, default_url, brand_info)
             if fb:
-                add_candidate(fb, 40, allow_compound=False)
+                add_candidate(fb, 45, "content_fallback", allow_compound=False, in_content=True)
+                used_fallback = True
 
-        if candidates:
-            # Pick highest-scoring candidate (tie-breaker: earlier discovery order)
-            candidates.sort(key=lambda x: (x[0], x[1]), reverse=True)
-            return candidates[0][2]
+        # Rank candidates using content-relevance scoring
+        ranked = []
+        for base_score, neg_order, src_name, in_content, cand in raw_candidates:
+            final_score = base_score
+            cand_words = [
+                w for w in re.findall(r'[a-z0-9]{3,}', cand.lower())
+                if w not in self._stopword_tokens
+            ]
+            if content_keywords and cand_words:
+                overlap = sum(1 for w in cand_words if w in content_keywords)
+                overlap_ratio = overlap / len(cand_words)
+                if overlap > 0:
+                    final_score += int(round(overlap_ratio * 10))
+                elif not in_content and len(content_keywords) >= 5:
+                    # External title (<title>/meta/nav) with 0% overlap against non-empty body
+                    final_score -= 12
 
-        # 12. Last resort: domain name only if URL exists and nothing meaningful could be derived
-        if default_url:
-            host = (urllib.parse.urlparse(default_url).netloc or "").lower()
-            host = host[4:] if host.startswith("www.") else host
-            if host:
-                return host
+            # Slight preference for descriptive multi-word titles over vague single words (unless known acronym)
+            if len(cand.split()) == 1 and cand.lower() not in self.known_acronyms:
+                final_score -= 10
+            if len(cand) > 150:
+                final_score -= 6
 
-        return "Knowledge Bank Entry"
+            ranked.append((final_score, neg_order, src_name, cand))
+
+        if ranked:
+            ranked.sort(key=lambda x: (x[0], x[1]), reverse=True)
+            best_score, _, best_src, best_title = ranked[0]
+            if best_src in ("url_slug", "content_fallback"):
+                used_fallback = True
+            return {
+                "title": best_title,
+                "source": best_src,
+                "used_fallback": used_fallback,
+                "candidates": [(r[0], r[2], r[3]) for r in ranked[:8]],
+                "rejected": rejected[:8],
+            }
+
+        # 12. Controlled fallback (never return website domain/branding or layout tokens)
+        cat_hint = self.classify_category("", "", default_url) if default_url else ""
+        controlled = f"{cat_hint} Document" if cat_hint and cat_hint not in ("Acts", "") else "Knowledge Bank Entry"
+        return {
+            "title": controlled,
+            "source": "controlled_fallback",
+            "used_fallback": True,
+            "candidates": [],
+            "rejected": rejected[:8],
+        }
+
+    def extract_title(self, soup, default_url="", menu_title=""):
+        """Returns the resolved title string using extract_title_with_diagnostics()."""
+        return self.extract_title_with_diagnostics(soup, default_url=default_url, menu_title=menu_title)["title"]
 
     def clean_slug_to_title(self, slug):
         """Converts raw URL slugs into human-readable titles preserving acronyms."""
@@ -789,9 +981,16 @@ class DataExtractor:
             'index', 'index.html', 'index.php', 'index.aspx',
             'default', 'default.aspx', 'page', 'pages', 'post', 'posts',
             'article', 'articles', 'doc', 'docs', 'view', 'detail', 'details',
-            'item', 'items', 'content'
+            'item', 'items', 'content', 'class', 'class.aspx', 'container',
+            'row', 'column', 'wrapper', 'section', 'header', 'footer',
+            'nav', 'navigation', 'menu', 'sidebar', 'admin', 'login', 'search'
         }
-        meaningful = [s for s in segments if s.lower() not in ignored_segments and not re.fullmatch(r'\d+', s)]
+        meaningful = [
+            s for s in segments
+            if s.lower() not in ignored_segments
+            and re.sub(r'\.(aspx|html|htm|php|jsp|cfm)$', '', s.lower()) not in ignored_segments
+            and not re.fullmatch(r'\d+', s)
+        ]
         if not meaningful:
             meaningful = [s for s in segments if 'notificationdetail' not in s.lower() and not re.fullmatch(r'\d+', s)]
         if not meaningful:
